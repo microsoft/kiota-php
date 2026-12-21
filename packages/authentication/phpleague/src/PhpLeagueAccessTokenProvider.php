@@ -69,6 +69,9 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
      */
     private AccessTokenCache $accessTokenCache;
 
+    /** @var string|null Identity owned by this provider, independent of other users of the context. */
+    private ?string $cacheIdentity;
+
     /**
      * Creates a new instance
      * @param TokenRequestContext $tokenRequestContext
@@ -93,6 +96,11 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
         $this->allowedHostsValidator->setAllowedHosts($allowedHosts);
         $this->oauthProvider = $oauthProvider ?? ProviderFactory::create($tokenRequestContext);
         $this->accessTokenCache = $accessTokenCache === null ? new InMemoryAccessTokenCache() : $accessTokenCache;
+        $this->cacheIdentity = $tokenRequestContext->getCacheKey();
+        if ($this->cacheIdentity === null) {
+            $tokenRequestContext->setCacheKey();
+            $this->cacheIdentity = $tokenRequestContext->getCacheKey();
+        }
         $this->observabilityOptions = $observabilityOptions ?? new ObservabilityOptions();
         $this->tracer = $this->observabilityOptions::getTracer();
 
@@ -137,8 +145,8 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             if ($additionalAuthenticationContext['claims'] ?? false) {
                 $span->setAttribute(self::CONTAINS_CLAIMS_KEY, true);
                 $claims = base64_decode(strval($additionalAuthenticationContext['claims']));
-                if ($this->tokenRequestContext->getCacheKey()) {
-                    $cachedToken = $this->accessTokenCache->getAccessToken($this->tokenRequestContext->getCacheKey());
+                if ($cacheKey = $this->getCacheKey()) {
+                    $cachedToken = $this->accessTokenCache->getAccessToken($cacheKey);
                     if ($cachedToken) {
                         $token = $this->tryCAETokenRefresh($cachedToken, $params, $claims, $span);
                         $this->cacheToken($token, $span);
@@ -150,8 +158,8 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                 }
             }
 
-            if ($this->tokenRequestContext->getCacheKey()) {
-                $cachedToken = $this->accessTokenCache->getAccessToken($this->tokenRequestContext->getCacheKey());
+            if ($cacheKey = $this->getCacheKey()) {
+                $cachedToken = $this->accessTokenCache->getAccessToken($cacheKey);
                 if ($cachedToken) {
                     if ($cachedToken->getExpires() && !$cachedToken->hasExpired()) {
                         $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
@@ -159,7 +167,8 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                         return new FulfilledPromise($cachedToken->getToken());
                     }
                     if ($cachedToken->getRefreshToken()) {
-                        $refreshedToken = $this->refreshToken($cachedToken->getRefreshToken(), [], $span);
+                        $refreshedToken = $this->refreshToken($cachedToken->getRefreshToken(),
+                            array_intersect_key($params, ['scope' => true, 'resource' => true]), $span);
                         $this->cacheToken($refreshedToken, $span);
                         $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
                         return new FulfilledPromise($refreshedToken->getToken());
@@ -222,6 +231,29 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     }
 
     /**
+     * Returns the cache key for this provider's authority, identity, grant and scopes.
+     * Returns null until the identity and scopes are known. Context-only cache keys are not used.
+     *
+     * @return string|null
+     */
+    public function getCacheKey(): ?string
+    {
+        if (!$this->cacheIdentity || !$this->scopes) {
+            return null;
+        }
+        $scopes = array_values(array_unique($this->scopes));
+        sort($scopes, SORT_STRING);
+        return hash('sha256', serialize([
+            $this->oauthProvider->getBaseAccessTokenUrl([]),
+            $this->tokenRequestContext->getTenantId(),
+            $this->cacheIdentity,
+            $this->tokenRequestContext->getGrantType(),
+            $this->tokenRequestContext->getParams()['resource'] ?? null,
+            $scopes
+        ]));
+    }
+
+    /**
      * @return TokenRequestContext
      */
     public function getTokenRequestContext(): TokenRequestContext
@@ -252,9 +284,12 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
      */
     private function cacheToken(AccessToken $token, SpanInterface $span): void
     {
-        $this->tokenRequestContext->setCacheKey($token);
-        if ($this->tokenRequestContext->getCacheKey()) {
-            $this->accessTokenCache->persistAccessToken($this->tokenRequestContext->getCacheKey(), $token);
+        if ($this->cacheIdentity === null) {
+            $this->tokenRequestContext->setCacheKey($token);
+            $this->cacheIdentity = $this->tokenRequestContext->getCacheKey();
+        }
+        if ($cacheKey = $this->getCacheKey()) {
+            $this->accessTokenCache->persistAccessToken($cacheKey, $token);
             $span->addEvent(self::TOKEN_CACHE_EVENT);
         }
     }
@@ -271,16 +306,12 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     {
         assert($span !== null);
         $span->addEvent(self::REFRESH_TOKEN_EVENT);
+        $refreshParams = $this->tokenRequestContext->getRefreshTokenParams($refreshToken);
         if ($params['claims'] ?? false) {
-            $params = $this->mergeClaims(
-                $this->tokenRequestContext->getRefreshTokenParams($refreshToken),
-                $params['claims']
-            );
+            $refreshParams = $this->mergeClaims($refreshParams, $params['claims']);
+            unset($params['claims']);
         }
-        $params = array_merge(
-            $this->tokenRequestContext->getRefreshTokenParams($refreshToken),
-            $params
-        );
+        $params = array_merge($refreshParams, $params);
         $result = $this->oauthProvider->getAccessToken('refresh_token', $params);
         $span->setAttribute(self::TOKEN_REFRESHED, true);
         // @phpstan-ignore-next-line
@@ -327,7 +358,10 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             if ($cachedToken->getRefreshToken()) {
                 try {
                     $result = $this->refreshToken($cachedToken->getRefreshToken(),
-                        ['claims' => $claims],
+                        array_merge(
+                            array_intersect_key($initialParams, ['scope' => true, 'resource' => true]),
+                            ['claims' => $claims]
+                        ),
                         $childSpan);
                     $childSpan->setStatus(StatusCode::STATUS_OK);
                     return $result;
@@ -394,7 +428,10 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                 $span->recordException($ex);
                 throw $ex;
             }
-            $this->tokenRequestContext = $context;
+            if ($context !== $this->tokenRequestContext) {
+                $this->tokenRequestContext = $context;
+                $this->cacheIdentity = $context->getCacheKey();
+            }
         } finally {
             $childSpan->end();
         }

@@ -18,6 +18,7 @@ use Microsoft\Kiota\Authentication\Oauth\ClientCredentialContext;
 use Microsoft\Kiota\Authentication\Oauth\ContinuousAccessEvaluationException;
 use Microsoft\Kiota\Authentication\Oauth\OnBehalfOfCertificateContext;
 use Microsoft\Kiota\Authentication\Oauth\OnBehalfOfContext;
+use Microsoft\Kiota\Authentication\Oauth\ProviderFactory;
 use Microsoft\Kiota\Authentication\Oauth\TokenRequestContext;
 use Microsoft\Kiota\Authentication\PhpLeagueAccessTokenProvider;
 use Microsoft\Kiota\Authentication\Test\Stub\StubAccessTokenCache;
@@ -102,7 +103,8 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         /** @var TokenRequestContext $tokenRequestContext */
         foreach ($oauthContexts as $tokenRequestContext) {
             $cache = new InMemoryAccessTokenCache($tokenRequestContext, new AccessToken(['access_token' => $this->testJWT, 'expires' => time() + 5]));
-            $tokenProvider = new PhpLeagueAccessTokenProvider($tokenRequestContext, [], [], null, $cache);
+            $tokenProvider = new PhpLeagueAccessTokenProvider($tokenRequestContext, ['https://graph.microsoft.com/.default'], [], null, $cache);
+            $cache->persistAccessToken($tokenProvider->getCacheKey(), $cache->getTokenWithContext($tokenRequestContext));
             $mockResponses = [
                 new Response(400),
             ];
@@ -123,7 +125,209 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
             ];
             $tokenProvider->getOauthProvider()->setHttpClient($this->getMockHttpClient($mockResponses));
             $this->assertEquals($this->testJWT, $tokenProvider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
-            $this->assertEquals($this->testJWT, $cache->getTokenWithContext($tokenRequestContext));
+            $this->assertEquals($this->testJWT, $cache->getAccessToken($tokenProvider->getCacheKey())->getToken());
+        }
+    }
+
+    /**
+     * @dataProvider sharedCachePartitions
+     */
+    public function testSharedCachePartitionsTokens(bool $sharedContext, array $scopesA, array $scopesB, string $authorityB): void
+    {
+        $contextsB = $this->getOauthContexts();
+        foreach ($this->getOauthContexts() as $index => $contextA) {
+            $cache = new InMemoryAccessTokenCache();
+            $contextB = $sharedContext ? $contextA : $contextsB[$index];
+            $providerA = new PhpLeagueAccessTokenProvider($contextA, $scopesA, [], null, $cache);
+            $providerB = new PhpLeagueAccessTokenProvider($contextB, $scopesB, [],
+                ProviderFactory::create($contextB, [], $authorityB), $cache);
+            foreach (['a' => $providerA, 'b' => $providerB] as $token => $provider) {
+                $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                    new Response(200, [], json_encode(['access_token' => $token, 'expires_in' => 3600]))
+                ]));
+            }
+            $this->assertSame('a', $providerA->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+            $this->assertSame('b', $providerB->getAuthorizationTokenAsync('https://outlook.office.com')->wait());
+            $this->assertSame('a', $providerA->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+            $this->assertSame('b', $providerB->getAuthorizationTokenAsync('https://outlook.office.com')->wait());
+        }
+    }
+
+    public function sharedCachePartitions(): array
+    {
+        $cases = [];
+        foreach ([false, true] as $sharedContext) {
+            $cases[] = [$sharedContext, ['https://graph.microsoft.com/.default'],
+                ['https://outlook.office.com/.default'], 'https://login.microsoftonline.com'];
+            $cases[] = [$sharedContext, ['User.Read'], ['Mail.Read'], 'https://login.microsoftonline.com'];
+            $cases[] = [$sharedContext, [], [], 'https://login.microsoftonline.com'];
+            $cases[] = [$sharedContext, ['User.Read'], ['User.Read'], 'https://login.microsoftonline.us'];
+        }
+        return $cases;
+    }
+
+    public function testSharedCacheReusesEquivalentScopeSets(): void
+    {
+        $cache = new InMemoryAccessTokenCache();
+        $providerA = new PhpLeagueAccessTokenProvider(
+            new ClientCredentialContext('tenant', 'client', 'secret'),
+            ['User.Read', 'Mail.Read'], [], null, $cache);
+        $providerB = new PhpLeagueAccessTokenProvider(
+            new ClientCredentialContext('tenant', 'client', 'secret'),
+            ['Mail.Read', 'User.Read', 'Mail.Read'], [], null, $cache);
+        $providerA->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+            new Response(200, [], json_encode(['access_token' => 'a', 'expires_in' => 3600]))
+        ]));
+        $providerB->getOauthProvider()->setHttpClient($this->getMockHttpClient([]));
+        $this->assertSame('a', $providerA->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+        $this->assertSame('a', $providerB->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+    }
+
+    public function testPreservesCustomCacheIdentityWhenSharedContextChanges(): void
+    {
+        $identity = 'caller-supplied-identity';
+        $context = $this->createMock(TokenRequestContext::class);
+        $context->method('getCacheKey')->willReturnCallback(function () use (&$identity) {
+            return $identity;
+        });
+        $context->method('getTenantId')->willReturn('tenant');
+        $context->method('getGrantType')->willReturn('client_credentials');
+        $context->method('getParams')->willReturn([]);
+        $context->method('getRefreshTokenParams')->willReturnCallback(function (string $refreshToken) {
+            return ['refresh_token' => $refreshToken];
+        });
+        $context->expects($this->never())->method('setCacheKey');
+        $cache = new InMemoryAccessTokenCache();
+        $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $key = $provider->getCacheKey();
+        $cache->persistAccessToken($key, new AccessToken(['access_token' => 'a', 'expires' => time() + 3600]));
+        $identity = 'another-provider-identity';
+        $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+            new Response(200, [], json_encode(['access_token' => 'refreshed-a', 'expires_in' => 3600])),
+            new Response(200, [], json_encode(['access_token' => 'new-a', 'expires_in' => 3600])),
+            new Response(200, [], json_encode(['access_token' => 'claims-a', 'expires_in' => 3600]))
+        ]));
+
+        $this->assertSame($key, $provider->getCacheKey());
+        $this->assertSame('a', $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+        $cache->persistAccessToken($key, new AccessToken([
+            'access_token' => 'a', 'expires' => time() - 1, 'refresh_token' => 'refresh-a'
+        ]));
+        $this->assertSame('refreshed-a', $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+        $this->assertSame($key, $provider->getCacheKey());
+        $this->assertSame('refreshed-a', $cache->getAccessToken($key)->getToken());
+        $identity = 'yet-another-provider-identity';
+        $cache->persistAccessToken($key, new AccessToken(['access_token' => 'a', 'expires' => time() - 1]));
+        $this->assertSame('new-a', $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+        $this->assertSame($key, $provider->getCacheKey());
+        $this->assertSame('new-a', $cache->getAccessToken($key)->getToken());
+        $identity = 'changed-before-claims';
+        $cache->persistAccessToken($key, new AccessToken([
+            'access_token' => 'new-a', 'expires' => time() + 3600, 'refresh_token' => 'refresh-a'
+        ]));
+        $this->assertSame('claims-a', $provider->getAuthorizationTokenAsync('https://graph.microsoft.com', [
+            'claims' => base64_encode('{"access_token":{}}')
+        ])->wait());
+        $this->assertSame($key, $provider->getCacheKey());
+        $this->assertSame('claims-a', $cache->getAccessToken($key)->getToken());
+    }
+
+    public function testSharedCacheDoesNotUseUnpartitionedTokens(): void
+    {
+        $context = new ClientCredentialContext('tenant', 'client', 'secret');
+        $cache = new InMemoryAccessTokenCache($context,
+            new AccessToken(['access_token' => 'unscoped', 'expires' => time() + 3600]));
+        $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+            new Response(200, [], json_encode(['access_token' => 'scoped', 'expires_in' => 3600]))
+        ]));
+        $this->assertSame('scoped', $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+    }
+
+    public function testSharedCachePartitionsIdentitiesAndResources(): void
+    {
+        $contextA = new ClientCredentialContext('tenant', 'client', 'secret');
+        foreach ([
+            new ClientCredentialContext('other-tenant', 'client', 'secret'),
+            new ClientCredentialContext('tenant', 'other-client', 'secret'),
+            new ClientCredentialContext('tenant', 'client', 'secret', ['resource' => 'https://outlook.office.com'])
+        ] as $contextB) {
+            $cache = new InMemoryAccessTokenCache();
+            $providerA = new PhpLeagueAccessTokenProvider($contextA, ['User.Read'], [], null, $cache);
+            $providerB = new PhpLeagueAccessTokenProvider($contextB, ['User.Read'], [], null, $cache);
+            foreach (['a' => $providerA, 'b' => $providerB] as $token => $provider) {
+                $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                    new Response(200, [], json_encode(['access_token' => $token, 'expires_in' => 3600]))
+                ]));
+            }
+            $url = 'https://graph.microsoft.com';
+            $this->assertSame('a', $providerA->getAuthorizationTokenAsync($url)->wait());
+            $this->assertSame('b', $providerB->getAuthorizationTokenAsync($url)->wait());
+            $this->assertSame('a', $providerA->getAuthorizationTokenAsync($url)->wait());
+        }
+    }
+
+    public function testSharedCachePartitionsRefreshAndClaimsRequests(): void
+    {
+        foreach ([false, true] as $sharedContext) {
+            foreach ([false, true] as $claimsRequest) {
+                $contextsB = $this->getOauthContexts();
+                foreach ($this->getOauthContexts() as $index => $contextA) {
+                    $cache = new InMemoryAccessTokenCache();
+                    $contextB = $sharedContext ? $contextA : $contextsB[$index];
+                    $providerA = new PhpLeagueAccessTokenProvider($contextA, ['User.Read'], [], null, $cache);
+                    $providerB = new PhpLeagueAccessTokenProvider($contextB, ['Mail.Read'], [], null, $cache);
+                    foreach (['a' => $providerA, 'b' => $providerB] as $token => $provider) {
+                        $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                            new Response(200, [], json_encode([
+                                'access_token' => $token, 'refresh_token' => "refresh-$token",
+                                'expires' => $claimsRequest ? time() + 3600 : time() - 1
+                            ])),
+                            function (Request $request) use ($token, $provider, $claimsRequest) {
+                                parse_str($request->getBody()->getContents(), $params);
+                                $this->assertSame("refresh-$token", $params['refresh_token']);
+                                $this->assertSame(implode(' ', $provider->getScopes()), $params['scope']);
+                                if ($claimsRequest) {
+                                    $this->assertSame('{"access_token":{}}', $params['claims']);
+                                }
+                                return new Response(200, [], json_encode([
+                                    'access_token' => "refreshed-$token", 'expires_in' => 3600
+                                ]));
+                            }
+                        ]));
+                    }
+                    $url = 'https://graph.microsoft.com';
+                    $this->assertSame('a', $providerA->getAuthorizationTokenAsync($url)->wait());
+                    $this->assertSame('b', $providerB->getAuthorizationTokenAsync($url)->wait());
+                    $claims = $claimsRequest ? ['claims' => base64_encode('{"access_token":{}}')] : [];
+                    $this->assertSame('refreshed-a', $providerA->getAuthorizationTokenAsync($url, $claims)->wait());
+                    $this->assertSame('refreshed-b', $providerB->getAuthorizationTokenAsync($url, $claims)->wait());
+                }
+            }
+        }
+    }
+
+    public function testRefreshRetainsRequestedResource(): void
+    {
+        foreach ([false, true] as $claimsRequest) {
+            $context = new ClientCredentialContext('tenant', 'client', 'secret', ['resource' => 'resource-a']);
+            $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read']);
+            $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                new Response(200, [], json_encode([
+                    'access_token' => 'a', 'refresh_token' => 'refresh-a',
+                    'expires' => $claimsRequest ? time() + 3600 : time() - 1
+                ])),
+                function (Request $request) {
+                    parse_str($request->getBody()->getContents(), $params);
+                    $this->assertSame('resource-a', $params['resource']);
+                    $this->assertSame('User.Read', $params['scope']);
+                    return new Response(200, [], json_encode(['access_token' => 'refreshed-a', 'expires_in' => 3600]));
+                }
+            ]));
+            $url = 'https://graph.microsoft.com';
+            $this->assertSame('a', $provider->getAuthorizationTokenAsync($url)->wait());
+            $claims = $claimsRequest ? ['claims' => base64_encode('{"access_token":{}}')] : [];
+            $this->assertSame('refreshed-a', $provider->getAuthorizationTokenAsync($url, $claims)->wait());
         }
     }
 
