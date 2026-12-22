@@ -231,7 +231,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     }
 
     /**
-     * Returns the cache key for this provider's authority, identity, grant and scopes.
+     * Returns the cache key for this provider's authority, identity, grant, scopes and claims configuration.
      * Returns null until the identity and scopes are known. Context-only cache keys are not used.
      *
      * @return string|null
@@ -244,13 +244,16 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
         }
         $scopes = array_values(array_unique($this->scopes));
         sort($scopes, SORT_STRING);
+        $params = $this->tokenRequestContext->getParams();
         return hash('sha256', serialize([
             $this->oauthProvider->getBaseAccessTokenUrl([]),
             $this->tokenRequestContext->getTenantId(),
             $this->cacheIdentity,
             $this->tokenRequestContext->getGrantType(),
-            $this->tokenRequestContext->getParams()['resource'] ?? null,
-            $scopes
+            $params['resource'] ?? null,
+            $scopes,
+            $params['claims'] ?? null,
+            $this->tokenRequestContext->isCAEEnabled()
         ]));
     }
 

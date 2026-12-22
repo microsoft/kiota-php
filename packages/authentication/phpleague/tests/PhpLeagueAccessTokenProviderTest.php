@@ -166,6 +166,33 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         return $cases;
     }
 
+    public function testSharedCacheSeparatesExplicitClaimsAndCAECapability(): void
+    {
+        $cache = new InMemoryAccessTokenCache();
+        $claims = '{"access_token":{"acrs":{"essential":true,"value":"test"}}}';
+        $plain = new ClientCredentialContext('tenant', 'client', 'secret');
+        $withClaims = new ClientCredentialContext('tenant', 'client', 'secret', ['claims' => $claims]);
+        $withCAE = new ClientCredentialContext('tenant', 'client', 'secret');
+        $withCAE->setCAEEnabled(true);
+        foreach ([
+            ['plain', $plain, null],
+            ['claims', $withClaims, $claims],
+            ['cae', $withCAE, PhpLeagueAccessTokenProvider::CP1_CLAIM],
+        ] as [$token, $context, $expectedClaims]) {
+            $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+            $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                function (Request $request) use ($token, $expectedClaims) {
+                    parse_str($request->getBody()->getContents(), $params);
+                    $this->assertSame($expectedClaims, $params['claims'] ?? null);
+                    return new Response(200, [], json_encode(['access_token' => $token, 'expires_in' => 3600]));
+                }
+            ]));
+
+            $this->assertSame($token, $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+            $this->assertSame($token, $provider->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
+        }
+    }
+
     public function testSharedCacheReusesEquivalentScopeSets(): void
     {
         $cache = new InMemoryAccessTokenCache();
