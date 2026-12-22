@@ -141,7 +141,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $span->setAttribute(self::URL_VALID_KEY, true);
             $this->scopes = $this->scopes ?: ["{$scheme}://{$host}/.default"];
             $span->setAttribute(self::SCOPES_KEY, implode(',', $this->scopes));
-            $params = array_merge($this->tokenRequestContext->getParams(), ['scope' => implode(' ', $this->scopes)]);
+            $params = $this->getTokenRequestParams();
             if ($additionalAuthenticationContext['claims'] ?? false) {
                 $span->setAttribute(self::CONTAINS_CLAIMS_KEY, true);
                 $claims = base64_decode(strval($additionalAuthenticationContext['claims']));
@@ -238,6 +238,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
      */
     public function getCacheKey(): ?string
     {
+        $this->cacheIdentity ??= $this->tokenRequestContext->getCacheKey();
         if (!$this->cacheIdentity || !$this->scopes) {
             return null;
         }
@@ -319,6 +320,14 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     }
 
     /**
+     * @return array<string, string>
+     */
+    private function getTokenRequestParams(): array
+    {
+        return array_merge($this->tokenRequestContext->getParams(), ['scope' => implode(' ', $this->scopes)]);
+    }
+
+    /**
      * @param array<string, string> $params
      * @param SpanInterface $span
      * @return AccessToken
@@ -369,11 +378,11 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                     $childSpan->recordException($ex);
                     $childSpan->setStatus(StatusCode::STATUS_ERROR);
                     $this->handleFailedCAETokenRefresh($claims, $childSpan);
-                    return $this->requestNewToken($initialParams, $childSpan);
+                    return $this->requestNewToken($this->getTokenRequestParams(), $childSpan);
                 }
             }
             $this->handleFailedCAETokenRefresh($claims, $childSpan);
-            return $this->requestNewToken($initialParams, $childSpan);
+            return $this->requestNewToken($this->getTokenRequestParams(), $childSpan);
         } finally {
             $scope->detach();
             $childSpan->end();

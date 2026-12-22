@@ -183,6 +183,22 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         $this->assertSame('a', $providerB->getAuthorizationTokenAsync('https://graph.microsoft.com')->wait());
     }
 
+    public function testSharedCacheReusesTokenForAnInitiallyUninitializedAuthorizationCodeContext(): void
+    {
+        $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'code', 'http://localhost');
+        $cache = new InMemoryAccessTokenCache();
+        $providerA = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $providerB = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $providerA->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+            new Response(200, [], json_encode(['access_token' => 'a', 'expires_in' => 3600]))
+        ]));
+        $providerB->getOauthProvider()->setHttpClient($this->getMockHttpClient([]));
+
+        $url = 'https://graph.microsoft.com';
+        $this->assertSame('a', $providerA->getAuthorizationTokenAsync($url)->wait());
+        $this->assertSame('a', $providerB->getAuthorizationTokenAsync($url)->wait());
+    }
+
     public function testPreservesCustomCacheIdentityWhenSharedContextChanges(): void
     {
         $identity = 'caller-supplied-identity';
@@ -642,6 +658,45 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
                 'claims' => $claims
             ])->wait());
             $this->assertTrue($callbackExecuted);
+        }
+    }
+
+    public function testCAEFallbackRequestsAndCachesTokenUsingReplacementContext(): void
+    {
+        foreach ([null, 'refresh-token'] as $refreshToken) {
+            $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'initial-code',
+                'http://localhost', ['resource' => 'resource-a']);
+            $replacement = new AuthorizationCodeContext('tenant', 'client', 'secret', 'replacement-code',
+                'http://localhost', ['resource' => 'resource-b']);
+            $context->setCAERedirectCallback(fn () => new FulfilledPromise($replacement));
+            $cache = new InMemoryAccessTokenCache();
+            $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+            $replacement->setCacheKey(new AccessToken(['access_token' => 'previous-replacement-token']));
+            $replacementProvider = new PhpLeagueAccessTokenProvider($replacement, ['User.Read'], [], null, $cache);
+            $response = ['access_token' => 'initial-token', 'expires_in' => 3600];
+            $mockResponses = [];
+            if ($refreshToken !== null) {
+                $response['refresh_token'] = $refreshToken;
+                $mockResponses[] = new Response(400, [], json_encode(['error' => 'invalid_grant']));
+            }
+            array_unshift($mockResponses, new Response(200, [], json_encode($response)));
+            $mockResponses[] = function (Request $request) {
+                parse_str($request->getBody()->getContents(), $params);
+                $this->assertSame('replacement-code', $params['code']);
+                $this->assertSame('resource-b', $params['resource']);
+                $this->assertSame('User.Read', $params['scope']);
+                return new Response(200, [], json_encode(['access_token' => 'replacement-token', 'expires_in' => 3600]));
+            };
+            $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient($mockResponses));
+
+            $url = 'https://graph.microsoft.com';
+            $this->assertSame('initial-token', $provider->getAuthorizationTokenAsync($url)->wait());
+            $initialKey = $provider->getCacheKey();
+            $this->assertSame('replacement-token', $provider->getAuthorizationTokenAsync($url, [
+                'claims' => base64_encode('{"access_token":{}}')
+            ])->wait());
+            $this->assertSame('initial-token', $cache->getAccessToken($initialKey)->getToken());
+            $this->assertSame('replacement-token', $cache->getAccessToken($replacementProvider->getCacheKey())->getToken());
         }
     }
 
