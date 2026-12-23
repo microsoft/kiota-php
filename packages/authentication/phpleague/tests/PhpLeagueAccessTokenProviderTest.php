@@ -262,6 +262,54 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         }
     }
 
+    public function testRefreshSessionFollowsExternalRotationOnlyFromSynchronizedCachePartition(): void
+    {
+        $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'code', 'http://localhost');
+        $cache = new InMemoryAccessTokenCache();
+        $providerA = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $providerB = new PhpLeagueAccessTokenProvider($context, ['Mail.Read'], [], null, $cache);
+        $client = $this->getMockHttpClient([
+            new Response(200, [], json_encode([
+                'access_token' => 'profile', 'refresh_token' => 'initial', 'expires_in' => 3600
+            ])),
+            function (RequestInterface $request) {
+                parse_str($request->getBody()->getContents(), $params);
+                $this->assertSame('refresh_token', $params['grant_type']);
+                $this->assertSame('external', $params['refresh_token']);
+                return new Response(200, [], json_encode(['access_token' => 'new-profile', 'expires_in' => 3600]));
+            },
+            function (RequestInterface $request) {
+                parse_str($request->getBody()->getContents(), $params);
+                $this->assertSame('external', $params['refresh_token']);
+                return new Response(200, [], json_encode([
+                    'access_token' => 'mail', 'refresh_token' => 'local-rotation', 'expires_in' => 3600
+                ]));
+            },
+            function (RequestInterface $request) {
+                parse_str($request->getBody()->getContents(), $params);
+                $this->assertSame('local-rotation', $params['refresh_token']);
+                $this->assertSame('{"access_token":{"test":true}}', $params['claims']);
+                return new Response(200, [], json_encode(['access_token' => 'challenged-profile', 'expires_in' => 3600]));
+            }
+        ]);
+        $providerA->getOauthProvider()->setHttpClient($client);
+        $providerB->getOauthProvider()->setHttpClient($client);
+
+        $url = 'https://graph.microsoft.com';
+        $this->assertSame('profile', $providerA->getAuthorizationTokenAsync($url)->wait());
+        $cache->persistAccessToken($providerA->getCacheKey(), new AccessToken([
+            'access_token' => 'externally-updated-profile', 'refresh_token' => 'external', 'expires' => time() - 1
+        ]));
+        $this->assertSame('new-profile', $providerA->getAuthorizationTokenAsync($url)->wait());
+        $this->assertSame('mail', $providerB->getAuthorizationTokenAsync($url)->wait());
+
+        $cache->persistAccessToken($providerA->getCacheKey(), new AccessToken([
+            'access_token' => 'stale-profile', 'refresh_token' => 'initial', 'expires' => time() + 3600
+        ]));
+        $claims = ['claims' => base64_encode('{"access_token":{"test":true}}')];
+        $this->assertSame('challenged-profile', $providerA->getAuthorizationTokenAsync($url, $claims)->wait());
+    }
+
     public function testSharedAuthorizationCodeContextRefreshesForDifferentScopes(): void
     {
         $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'code', 'http://localhost');

@@ -79,7 +79,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     /**
      * Share refresh tokens only while the same cache and sign-in context are in use.
      * A false entry records a redeemed code for which no refresh token is available.
-     * @var WeakMap<AccessTokenCache, WeakMap<TokenRequestContext, array<string, string|false>>>|null
+     * @var WeakMap<AccessTokenCache, WeakMap<TokenRequestContext, array<string, array{token: string|false, cacheKeys: array<string, true>}>>>|null
      */
     private static ?WeakMap $sessionRefreshTokens = null;
 
@@ -155,11 +155,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $params = $this->getTokenRequestParams();
             $cacheKey = $this->getCacheKey();
             $cachedToken = $cacheKey ? $this->accessTokenCache->getAccessToken($cacheKey) : null;
-            $sessionRefreshToken = $this->getSessionRefreshToken();
-            if ($sessionRefreshToken === null && $cachedToken) {
-                $this->rememberSessionRefreshToken($cachedToken->getRefreshToken() ?: false);
-                $sessionRefreshToken = $this->getSessionRefreshToken();
-            }
+            $sessionRefreshToken = $this->getSessionRefreshToken($cacheKey, $cachedToken);
             $refreshToken = $sessionRefreshToken ?: $cachedToken?->getRefreshToken();
             if ($additionalAuthenticationContext['claims'] ?? false) {
                 $span->setAttribute(self::CONTAINS_CLAIMS_KEY, true);
@@ -305,27 +301,34 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
         $this->rememberSessionRefreshToken($token->getRefreshToken() ?: false);
         if ($cacheKey = $this->getCacheKey()) {
             $this->accessTokenCache->persistAccessToken($cacheKey, $token);
+            $this->rememberSessionRefreshToken(false, $cacheKey);
             $span->addEvent(self::TOKEN_CACHE_EVENT);
         }
     }
 
-    private function rememberSessionRefreshToken(string|false $refreshToken): void
+    private function rememberSessionRefreshToken(string|false $refreshToken, ?string $cacheKey = null): void
     {
         if ($sessionKey = $this->getRefreshSessionKey()) {
             if (self::$sessionRefreshTokens === null) {
-                /** @var WeakMap<AccessTokenCache, WeakMap<TokenRequestContext, array<string, string|false>>> $sessionRefreshTokens */
-                $sessionRefreshTokens = new WeakMap();
-                self::$sessionRefreshTokens = $sessionRefreshTokens;
+                self::$sessionRefreshTokens = new WeakMap();
             }
             $sessions = self::$sessionRefreshTokens[$this->accessTokenCache] ?? null;
             if ($sessions === null) {
-                /** @var WeakMap<TokenRequestContext, array<string, string|false>> $sessions */
+                /** @var WeakMap<TokenRequestContext, array<string, array{token: string|false, cacheKeys: array<string, true>}>> $sessions */
                 $sessions = new WeakMap();
                 self::$sessionRefreshTokens->offsetSet($this->accessTokenCache, $sessions);
             }
-            $refreshTokens = $sessions[$this->tokenRequestContext] ?? [];
-            $refreshTokens[$sessionKey] = $refreshToken ?: ($refreshTokens[$sessionKey] ?? false);
-            $sessions[$this->tokenRequestContext] = $refreshTokens;
+            $entries = $sessions[$this->tokenRequestContext] ?? [];
+            $entry = $entries[$sessionKey] ?? ['token' => false, 'cacheKeys' => []];
+            if ($refreshToken && $refreshToken !== $entry['token']) {
+                // A rotation invalidates the association with all other access-token partitions.
+                $entry = ['token' => $refreshToken, 'cacheKeys' => []];
+            }
+            if ($cacheKey !== null) {
+                $entry['cacheKeys'][$cacheKey] = true;
+            }
+            $entries[$sessionKey] = $entry;
+            $sessions[$this->tokenRequestContext] = $entries;
         }
     }
 
@@ -339,11 +342,23 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $context->getClientId(), $this->cacheIdentity]);
     }
 
-    private function getSessionRefreshToken(): string|false|null
+    private function getSessionRefreshToken(?string $cacheKey, ?AccessToken $cachedToken): string|false|null
     {
         $sessionKey = $this->getRefreshSessionKey();
-        return $sessionKey === null ? null :
-            (self::$sessionRefreshTokens[$this->accessTokenCache][$this->tokenRequestContext][$sessionKey] ?? null);
+        if ($sessionKey === null) {
+            return null;
+        }
+        $entry = self::$sessionRefreshTokens[$this->accessTokenCache][$this->tokenRequestContext][$sessionKey] ?? null;
+        if ($cacheKey !== null && $cachedToken !== null) {
+            $cachedRefreshToken = $cachedToken->getRefreshToken() ?: false;
+            // Only a partition known to follow the current session can report an external rotation.
+            if ($entry === null || $cachedRefreshToken === $entry['token']
+                || ($cachedRefreshToken && isset($entry['cacheKeys'][$cacheKey]))) {
+                $this->rememberSessionRefreshToken($cachedRefreshToken, $cacheKey);
+                return $cachedRefreshToken;
+            }
+        }
+        return $entry['token'] ?? null;
     }
 
     /**
