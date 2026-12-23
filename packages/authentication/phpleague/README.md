@@ -38,12 +38,6 @@ with explicit scopes, and call
 The provider's `getCacheKey()` returns `null` until its identity and scopes are known; when scopes
 are omitted, they are inferred from the first request URL.
 
-Providers that share the same authorization-code context object, cache instance, and token endpoint
-can also reuse the sign-in's current refresh token while those objects are alive. Their access tokens
-remain separate. If the code was redeemed without a refresh token and a new access token is needed,
-the app must obtain a fresh authorization code. This does not share refresh state across PHP requests
-or separately created contexts.
-
 ## Contributing
 
 This project welcomes contributions and suggestions. This project welcomes contributions and suggestions. Issues and pull requests should be made against the [kiota-php](https://github.com/microsoft/kiota-php/) repository.
