@@ -156,14 +156,18 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $cacheKey = $this->getCacheKey();
             $cachedToken = $cacheKey ? $this->accessTokenCache->getAccessToken($cacheKey) : null;
             $sessionRefreshToken = $this->getSessionRefreshToken();
+            if ($sessionRefreshToken === null && $cachedToken) {
+                $this->rememberSessionRefreshToken($cachedToken->getRefreshToken() ?: false);
+                $sessionRefreshToken = $this->getSessionRefreshToken();
+            }
             $refreshToken = $sessionRefreshToken ?: $cachedToken?->getRefreshToken();
             if ($additionalAuthenticationContext['claims'] ?? false) {
                 $span->setAttribute(self::CONTAINS_CLAIMS_KEY, true);
                 $claims = base64_decode(strval($additionalAuthenticationContext['claims']));
-                if ($cachedToken) {
+                if ($cachedToken || $sessionRefreshToken !== null) {
                     $token = $this->tryCAETokenRefresh($refreshToken, $params, $claims, $span);
                     $this->cacheToken($token, $span);
-                    $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
+                    $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, $cachedToken !== null);
                     $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
                     return new FulfilledPromise($token->getToken());
                 }
@@ -176,11 +180,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             }
 
             if ($refreshToken) {
-                $refreshParams = $this->getRefreshRequestParams($params);
-                if (isset($claims) && $claims !== false) {
-                    $refreshParams = $this->mergeClaims($refreshParams, $claims, true);
-                }
-                $token = $this->refreshToken($refreshToken, $refreshParams, $span);
+                $token = $this->refreshToken($refreshToken, $this->getRefreshRequestParams($params), $span);
             } elseif ($sessionRefreshToken === false) {
                 throw new RuntimeException('The authorization code has already been redeemed and no refresh token is available. Sign in again.');
             } else {
@@ -436,11 +436,11 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                 } catch (\Exception $ex) {
                     $childSpan->recordException($ex);
                     $childSpan->setStatus(StatusCode::STATUS_ERROR);
-                    $this->handleFailedCAETokenRefresh($claims, $childSpan);
-                    return $this->requestNewToken($this->getTokenRequestParams(), $childSpan);
                 }
             }
-            $this->handleFailedCAETokenRefresh($claims, $childSpan);
+            $redeemedCode = $this->tokenRequestContext->getGrantType() === 'authorization_code'
+                ? ($initialParams['code'] ?? null) : null;
+            $this->handleFailedCAETokenRefresh($claims, $childSpan, $redeemedCode);
             return $this->requestNewToken($this->getTokenRequestParams(), $childSpan);
         } finally {
             $scope->detach();
@@ -451,9 +451,10 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     /**
      * @param string $claims
      * @param SpanInterface $span
+     * @param string|null $redeemedCode
      * @throws ContinuousAccessEvaluationException
      */
-    private function handleFailedCAETokenRefresh(string $claims, SpanInterface $span): void
+    private function handleFailedCAETokenRefresh(string $claims, SpanInterface $span, ?string $redeemedCode): void
     {
         $childSpan = $this->tracer->spanBuilder('handleFailedCAETokenRefresh')
             ->setParent(Context::getCurrent())
@@ -494,6 +495,16 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
                     $claims
                 );
                 $span->recordException($ex);
+                throw $ex;
+            }
+            if ($redeemedCode !== null && $context->getGrantType() === 'authorization_code'
+                && ($context->getParams()['code'] ?? null) === $redeemedCode) {
+                $ex = new ContinuousAccessEvaluationException(
+                    "Redirect callback must provide a fresh authorization code",
+                    $claims
+                );
+                $childSpan->setStatus(StatusCode::STATUS_ERROR);
+                $childSpan->recordException($ex);
                 throw $ex;
             }
             if ($context !== $this->tokenRequestContext) {

@@ -229,6 +229,39 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         $this->assertSame('a', $providerB->getAuthorizationTokenAsync($url)->wait());
     }
 
+    public function testPreloadedRefreshTokenSeedsSessionWithoutOverwritingRotation(): void
+    {
+        $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'code', 'http://localhost');
+        $cache = new InMemoryAccessTokenCache();
+        $preloaded = new AccessToken([
+            'access_token' => 'profile', 'refresh_token' => 'preloaded-refresh', 'expires' => time() + 3600
+        ]);
+        $context->setCacheKey($preloaded);
+        $providerA = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $cache->persistAccessToken($providerA->getCacheKey(), $preloaded);
+        $providerA->getOauthProvider()->setHttpClient($this->getMockHttpClient([]));
+        $url = 'https://graph.microsoft.com';
+        foreach ([
+            ['Mail.Read', 'preloaded-refresh', 'mail'],
+            ['Calendars.Read', 'rotated-refresh', 'calendar']
+        ] as [$scope, $expectedRefreshToken, $accessToken]) {
+            $this->assertSame('profile', $providerA->getAuthorizationTokenAsync($url)->wait());
+            $provider = new PhpLeagueAccessTokenProvider($context, [$scope], [], null, $cache);
+            $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+                function (RequestInterface $request) use ($scope, $expectedRefreshToken, $accessToken) {
+                    parse_str($request->getBody()->getContents(), $params);
+                    $this->assertSame('refresh_token', $params['grant_type']);
+                    $this->assertSame($expectedRefreshToken, $params['refresh_token']);
+                    $this->assertSame($scope, $params['scope']);
+                    return new Response(200, [], json_encode([
+                        'access_token' => $accessToken, 'refresh_token' => 'rotated-refresh', 'expires_in' => 3600
+                    ]));
+                }
+            ]));
+            $this->assertSame($accessToken, $provider->getAuthorizationTokenAsync($url)->wait());
+        }
+    }
+
     public function testSharedAuthorizationCodeContextRefreshesForDifferentScopes(): void
     {
         $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'code', 'http://localhost');
@@ -843,12 +876,14 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
     public function testAuthenticationContinuesAfterCAETokenRefreshSuccess(): void
     {
         $oauthContexts = $this->getOauthContexts();
-        foreach ($oauthContexts as $context) {
+        $replacementContexts = $this->getOauthContexts('tenantId', 'fresh-code');
+        foreach ($oauthContexts as $index => $context) {
             $context->setCAEEnabled(true);
+            $replacement = $replacementContexts[$index];
             $callbackExecuted = false;
-            $context->setCAERedirectCallback(function () use (&$callbackExecuted, $context) {
+            $context->setCAERedirectCallback(function () use (&$callbackExecuted, $replacement) {
                 $callbackExecuted = true;
-                return new FulfilledPromise($context);
+                return new FulfilledPromise($replacement);
             });
             $tokenProvider = new PhpLeagueAccessTokenProvider($context);
             $mockResponses = [
@@ -869,43 +904,89 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
         }
     }
 
-    public function testCAEFallbackRequestsAndCachesTokenUsingReplacementContext(): void
+    /**
+     * @dataProvider caeFallbackCases
+     */
+    public function testCAEFallbackRequestsAndCachesTokenUsingReplacementContext(
+        bool $hasCachedAccessToken, ?string $refreshToken
+    ): void
     {
-        foreach ([null, 'refresh-token'] as $refreshToken) {
-            $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'initial-code',
-                'http://localhost', ['resource' => 'resource-a']);
-            $replacement = new AuthorizationCodeContext('tenant', 'client', 'secret', 'replacement-code',
-                'http://localhost', ['resource' => 'resource-b']);
-            $context->setCAERedirectCallback(fn () => new FulfilledPromise($replacement));
-            $cache = new InMemoryAccessTokenCache();
-            $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
-            $replacement->setCacheKey(new AccessToken(['access_token' => 'previous-replacement-token']));
-            $replacementProvider = new PhpLeagueAccessTokenProvider($replacement, ['User.Read'], [], null, $cache);
-            $response = ['access_token' => 'initial-token', 'expires_in' => 3600];
-            $mockResponses = [];
-            if ($refreshToken !== null) {
-                $response['refresh_token'] = $refreshToken;
-                $mockResponses[] = new Response(400, [], json_encode(['error' => 'invalid_grant']));
-            }
-            array_unshift($mockResponses, new Response(200, [], json_encode($response)));
-            $mockResponses[] = function (Request $request) {
+        $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'initial-code',
+            'http://localhost', ['resource' => 'resource-a']);
+        $replacement = new AuthorizationCodeContext('tenant', 'client', 'secret', 'replacement-code',
+            'http://localhost', ['resource' => 'resource-b']);
+        $context->setCAERedirectCallback(fn () => new FulfilledPromise($replacement));
+        $cache = new InMemoryAccessTokenCache();
+        $provider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $scopes = $hasCachedAccessToken ? ['User.Read'] : ['Mail.Read'];
+        $challengedProvider = $hasCachedAccessToken ? $provider :
+            new PhpLeagueAccessTokenProvider($context, $scopes, [], null, $cache);
+        $replacement->setCacheKey(new AccessToken(['access_token' => 'previous-replacement-token']));
+        $replacementProvider = new PhpLeagueAccessTokenProvider($replacement, $scopes, [], null, $cache);
+        $response = ['access_token' => 'initial-token', 'expires_in' => 3600];
+        $mockResponses = [];
+        if ($refreshToken !== null) {
+            $response['refresh_token'] = $refreshToken;
+            $mockResponses[] = function (RequestInterface $request) use ($refreshToken) {
                 parse_str($request->getBody()->getContents(), $params);
-                $this->assertSame('replacement-code', $params['code']);
-                $this->assertSame('resource-b', $params['resource']);
-                $this->assertSame('User.Read', $params['scope']);
-                return new Response(200, [], json_encode(['access_token' => 'replacement-token', 'expires_in' => 3600]));
+                $this->assertSame('refresh_token', $params['grant_type']);
+                $this->assertSame($refreshToken, $params['refresh_token']);
+                return new Response(400, [], json_encode(['error' => 'invalid_grant']));
             };
-            $provider->getOauthProvider()->setHttpClient($this->getMockHttpClient($mockResponses));
-
-            $url = 'https://graph.microsoft.com';
-            $this->assertSame('initial-token', $provider->getAuthorizationTokenAsync($url)->wait());
-            $initialKey = $provider->getCacheKey();
-            $this->assertSame('replacement-token', $provider->getAuthorizationTokenAsync($url, [
-                'claims' => base64_encode('{"access_token":{}}')
-            ])->wait());
-            $this->assertSame('initial-token', $cache->getAccessToken($initialKey)->getToken());
-            $this->assertSame('replacement-token', $cache->getAccessToken($replacementProvider->getCacheKey())->getToken());
         }
+        array_unshift($mockResponses, new Response(200, [], json_encode($response)));
+        $mockResponses[] = function (Request $request) use ($scopes) {
+            parse_str($request->getBody()->getContents(), $params);
+            $this->assertSame('replacement-code', $params['code']);
+            $this->assertSame('resource-b', $params['resource']);
+            $this->assertSame(implode(' ', $scopes), $params['scope']);
+            return new Response(200, [], json_encode(['access_token' => 'replacement-token', 'expires_in' => 3600]));
+        };
+        $client = $this->getMockHttpClient($mockResponses);
+        $provider->getOauthProvider()->setHttpClient($client);
+        $challengedProvider->getOauthProvider()->setHttpClient($client);
+
+        $url = 'https://graph.microsoft.com';
+        $this->assertSame('initial-token', $provider->getAuthorizationTokenAsync($url)->wait());
+        $initialKey = $provider->getCacheKey();
+        $this->assertSame('replacement-token', $challengedProvider->getAuthorizationTokenAsync($url, [
+            'claims' => base64_encode('{"access_token":{}}')
+        ])->wait());
+        $this->assertSame('initial-token', $cache->getAccessToken($initialKey)->getToken());
+        $this->assertSame('replacement-token', $cache->getAccessToken($replacementProvider->getCacheKey())->getToken());
+    }
+
+    public function caeFallbackCases(): array
+    {
+        return [
+            'cached access token, no refresh token' => [true, null],
+            'cached access token, rejected refresh token' => [true, 'refresh-token'],
+            'cache miss, no refresh token' => [false, null],
+            'cache miss, rejected refresh token' => [false, 'refresh-token']
+        ];
+    }
+
+    public function testCAEFallbackRejectsPreviouslyRedeemedAuthorizationCode(): void
+    {
+        $context = new AuthorizationCodeContext('tenant', 'client', 'secret', 'spent-code', 'http://localhost');
+        $context->setCAERedirectCallback(fn () => new FulfilledPromise(
+            new AuthorizationCodeContext('tenant', 'client', 'secret', 'spent-code', 'http://localhost')
+        ));
+        $cache = new InMemoryAccessTokenCache();
+        $initialProvider = new PhpLeagueAccessTokenProvider($context, ['User.Read'], [], null, $cache);
+        $challengedProvider = new PhpLeagueAccessTokenProvider($context, ['Mail.Read'], [], null, $cache);
+        $initialProvider->getOauthProvider()->setHttpClient($this->getMockHttpClient([
+            new Response(200, [], json_encode(['access_token' => 'profile', 'expires_in' => 3600]))
+        ]));
+        $challengedProvider->getOauthProvider()->setHttpClient($this->getMockHttpClient([]));
+        $url = 'https://graph.microsoft.com';
+        $this->assertSame('profile', $initialProvider->getAuthorizationTokenAsync($url)->wait());
+
+        $this->expectException(ContinuousAccessEvaluationException::class);
+        $this->expectExceptionMessage('Redirect callback must provide a fresh authorization code');
+        $challengedProvider->getAuthorizationTokenAsync($url, [
+            'claims' => base64_encode('{"access_token":{}}')
+        ])->wait();
     }
 
     private function getMockHttpClient(array $mockResponses): Client
@@ -915,16 +996,16 @@ class PhpLeagueAccessTokenProviderTest extends TestCase
 
     /**
      * @param string $tenantId
+     * @param string $authCode
      * @return array<TokenRequestContext>
      */
-    private function getOauthContexts(string $tenantId = 'tenantId'): array
+    private function getOauthContexts(string $tenantId = 'tenantId', string $authCode = '123'): array
     {
         $clientId = 'clientId';
         $clientSecret = 'clientSecret';
         $certificatePath = __DIR__. DIRECTORY_SEPARATOR .'sample_cert.pem';
         $privateKeyPath = __DIR__ . DIRECTORY_SEPARATOR . 'sample_private_key.pem';
         $privateKeyPassphrase = 'pass';
-        $authCode = '123';
         $redirectUri = 'http://localhost:1234';
         $assertion = 'jwtToken';
 
