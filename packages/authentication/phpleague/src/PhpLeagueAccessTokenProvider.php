@@ -19,6 +19,8 @@ use League\OAuth2\Client\Provider\Exception\IdentityProviderException;
 use League\OAuth2\Client\Token\AccessToken;
 use Microsoft\Kiota\Abstractions\Authentication\AccessTokenProvider;
 use Microsoft\Kiota\Abstractions\Authentication\AllowedHostsValidator;
+use Microsoft\Kiota\Authentication\Oauth\AuthorizationCodeCertificateContext;
+use Microsoft\Kiota\Authentication\Oauth\AuthorizationCodeContext;
 use Microsoft\Kiota\Authentication\Oauth\ContinuousAccessEvaluationException;
 use Microsoft\Kiota\Authentication\Oauth\ProviderFactory;
 use Microsoft\Kiota\Authentication\Cache\AccessTokenCache;
@@ -28,6 +30,8 @@ use OpenTelemetry\API\Trace\SpanInterface;
 use OpenTelemetry\API\Trace\StatusCode;
 use OpenTelemetry\API\Trace\TracerInterface;
 use OpenTelemetry\Context\Context;
+use RuntimeException;
+use WeakMap;
 
 /**
  * Class PhpLeagueAccessTokenProvider
@@ -71,6 +75,13 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
 
     /** @var string|null Identity owned by this provider, independent of other users of the context. */
     private ?string $cacheIdentity;
+
+    /**
+     * Share refresh tokens only while the same cache and sign-in context are in use.
+     * A false entry records a redeemed code for which no refresh token is available.
+     * @var WeakMap<AccessTokenCache, WeakMap<TokenRequestContext, array<string, string|false>>>|null
+     */
+    private static ?WeakMap $sessionRefreshTokens = null;
 
     /**
      * Creates a new instance
@@ -142,40 +153,39 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $this->scopes = $this->scopes ?: ["{$scheme}://{$host}/.default"];
             $span->setAttribute(self::SCOPES_KEY, implode(',', $this->scopes));
             $params = $this->getTokenRequestParams();
+            $cacheKey = $this->getCacheKey();
+            $cachedToken = $cacheKey ? $this->accessTokenCache->getAccessToken($cacheKey) : null;
+            $sessionRefreshToken = $this->getSessionRefreshToken();
+            $refreshToken = $sessionRefreshToken ?: $cachedToken?->getRefreshToken();
             if ($additionalAuthenticationContext['claims'] ?? false) {
                 $span->setAttribute(self::CONTAINS_CLAIMS_KEY, true);
                 $claims = base64_decode(strval($additionalAuthenticationContext['claims']));
-                if ($cacheKey = $this->getCacheKey()) {
-                    $cachedToken = $this->accessTokenCache->getAccessToken($cacheKey);
-                    if ($cachedToken) {
-                        $token = $this->tryCAETokenRefresh($cachedToken, $params, $claims, $span);
-                        $this->cacheToken($token, $span);
-                        $tokenFromCache = $token->getToken();
-                        $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
-                        $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
-                        return new FulfilledPromise($tokenFromCache);
-                    }
+                if ($cachedToken) {
+                    $token = $this->tryCAETokenRefresh($refreshToken, $params, $claims, $span);
+                    $this->cacheToken($token, $span);
+                    $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
+                    $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
+                    return new FulfilledPromise($token->getToken());
                 }
             }
 
-            if ($cacheKey = $this->getCacheKey()) {
-                $cachedToken = $this->accessTokenCache->getAccessToken($cacheKey);
-                if ($cachedToken) {
-                    if ($cachedToken->getExpires() && !$cachedToken->hasExpired()) {
-                        $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
-                        $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
-                        return new FulfilledPromise($cachedToken->getToken());
-                    }
-                    if ($cachedToken->getRefreshToken()) {
-                        $refreshedToken = $this->refreshToken($cachedToken->getRefreshToken(),
-                            array_intersect_key($params, ['scope' => true, 'resource' => true]), $span);
-                        $this->cacheToken($refreshedToken, $span);
-                        $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
-                        return new FulfilledPromise($refreshedToken->getToken());
-                    }
-                }
+            if ($cachedToken && $cachedToken->getExpires() && !$cachedToken->hasExpired()) {
+                $span->setAttribute(self::TOKEN_FROM_CACHE_KEY, true);
+                $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
+                return new FulfilledPromise($cachedToken->getToken());
             }
-            $token = $this->requestNewToken($params, $span);
+
+            if ($refreshToken) {
+                $refreshParams = $this->getRefreshRequestParams($params);
+                if (isset($claims) && $claims !== false) {
+                    $refreshParams = $this->mergeClaims($refreshParams, $claims, true);
+                }
+                $token = $this->refreshToken($refreshToken, $refreshParams, $span);
+            } elseif ($sessionRefreshToken === false) {
+                throw new RuntimeException('The authorization code has already been redeemed and no refresh token is available. Sign in again.');
+            } else {
+                $token = $this->requestNewToken($params, $span);
+            }
             $this->cacheToken($token, $span);
             $result = new FulfilledPromise($token->getToken());
             $span->setAttribute(self::TOKEN_GET_RESULT_KEY, true);
@@ -292,10 +302,48 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             $this->tokenRequestContext->setCacheKey($token);
             $this->cacheIdentity = $this->tokenRequestContext->getCacheKey();
         }
+        $this->rememberSessionRefreshToken($token->getRefreshToken() ?: false);
         if ($cacheKey = $this->getCacheKey()) {
             $this->accessTokenCache->persistAccessToken($cacheKey, $token);
             $span->addEvent(self::TOKEN_CACHE_EVENT);
         }
+    }
+
+    private function rememberSessionRefreshToken(string|false $refreshToken): void
+    {
+        if ($sessionKey = $this->getRefreshSessionKey()) {
+            if (self::$sessionRefreshTokens === null) {
+                /** @var WeakMap<AccessTokenCache, WeakMap<TokenRequestContext, array<string, string|false>>> $sessionRefreshTokens */
+                $sessionRefreshTokens = new WeakMap();
+                self::$sessionRefreshTokens = $sessionRefreshTokens;
+            }
+            $sessions = self::$sessionRefreshTokens[$this->accessTokenCache] ?? null;
+            if ($sessions === null) {
+                /** @var WeakMap<TokenRequestContext, array<string, string|false>> $sessions */
+                $sessions = new WeakMap();
+                self::$sessionRefreshTokens->offsetSet($this->accessTokenCache, $sessions);
+            }
+            $refreshTokens = $sessions[$this->tokenRequestContext] ?? [];
+            $refreshTokens[$sessionKey] = $refreshToken ?: ($refreshTokens[$sessionKey] ?? false);
+            $sessions[$this->tokenRequestContext] = $refreshTokens;
+        }
+    }
+
+    private function getRefreshSessionKey(): ?string
+    {
+        $context = $this->tokenRequestContext;
+        if (!$this->cacheIdentity || !($context instanceof AuthorizationCodeContext || $context instanceof AuthorizationCodeCertificateContext)) {
+            return null;
+        }
+        return serialize([$this->oauthProvider->getBaseAccessTokenUrl([]), $context->getTenantId(),
+            $context->getClientId(), $this->cacheIdentity]);
+    }
+
+    private function getSessionRefreshToken(): string|false|null
+    {
+        $sessionKey = $this->getRefreshSessionKey();
+        return $sessionKey === null ? null :
+            (self::$sessionRefreshTokens[$this->accessTokenCache][$this->tokenRequestContext][$sessionKey] ?? null);
     }
 
     /**
@@ -317,6 +365,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
         }
         $params = array_merge($refreshParams, $params);
         $result = $this->oauthProvider->getAccessToken('refresh_token', $params);
+        $this->rememberSessionRefreshToken($result->getRefreshToken() ?: $refreshToken);
         $span->setAttribute(self::TOKEN_REFRESHED, true);
         // @phpstan-ignore-next-line
         return $result;
@@ -328,6 +377,16 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     private function getTokenRequestParams(): array
     {
         return array_merge($this->tokenRequestContext->getParams(), ['scope' => implode(' ', $this->scopes)]);
+    }
+
+    /**
+     * @param array<string, string> $params
+     * @return array<string, string>
+     */
+    private function getRefreshRequestParams(array $params): array
+    {
+        $params = array_intersect_key($params, ['scope' => true, 'resource' => true, 'claims' => true]);
+        return $this->tokenRequestContext->isCAEEnabled() ? $this->mergeClaims($params, self::CP1_CLAIM) : $params;
     }
 
     /**
@@ -351,7 +410,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
      * If that fails, call the redirect callback if it's available. Otherwise, fail with an exception containing the
      * claims
      *
-     * @param AccessToken $cachedToken
+     * @param string|null $refreshToken
      * @param array<string, string> $initialParams
      * @param string $claims
      * @param SpanInterface $span
@@ -359,7 +418,7 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
      * @throws ContinuousAccessEvaluationException
      * @throws IdentityProviderException
      */
-    private function tryCAETokenRefresh(AccessToken $cachedToken, array $initialParams, string $claims, SpanInterface $span): AccessToken
+    private function tryCAETokenRefresh(?string $refreshToken, array $initialParams, string $claims, SpanInterface $span): AccessToken
     {
         $childSpan = $this->tracer->spanBuilder('tryCAETokenRefresh')
             ->setParent(Context::getCurrent())
@@ -367,13 +426,10 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
             ->startSpan();
         $scope = $childSpan->activate();
         try {
-            if ($cachedToken->getRefreshToken()) {
+            if ($refreshToken) {
                 try {
-                    $result = $this->refreshToken($cachedToken->getRefreshToken(),
-                        array_merge(
-                            array_intersect_key($initialParams, ['scope' => true, 'resource' => true]),
-                            ['claims' => $claims]
-                        ),
+                    $result = $this->refreshToken($refreshToken,
+                        $this->mergeClaims($this->getRefreshRequestParams($initialParams), $claims, true),
                         $childSpan);
                     $childSpan->setStatus(StatusCode::STATUS_OK);
                     return $result;
@@ -452,15 +508,26 @@ class PhpLeagueAccessTokenProvider implements AccessTokenProvider
     /**
      * @param array<string, string> $params
      * @param string $claims
+     * @param bool $preferIncoming Whether incoming claims replace conflicting configured claims
      * @return array<string, string>
      */
-    private function mergeClaims(array $params, string $claims): array
+    private function mergeClaims(array $params, string $claims, bool $preferIncoming = false): array
     {
         if ($params['claims'] ?? false) {
             $paramClaims = json_decode($params['claims'], true);
             $newClaims = json_decode($claims, true);
             if (is_array($paramClaims) && is_array($newClaims)) {
-                $mergedClaims = array_merge_recursive($paramClaims, $newClaims);
+                if ($preferIncoming) {
+                    $mergedClaims = $paramClaims;
+                    foreach ($newClaims as $target => $targetClaims) {
+                        $configuredClaims = $paramClaims[$target] ?? null;
+                        $mergedClaims[$target] = is_array($configuredClaims) && is_array($targetClaims)
+                            ? (object) array_replace($configuredClaims, $targetClaims)
+                            : $targetClaims;
+                    }
+                } else {
+                    $mergedClaims = array_merge_recursive($paramClaims, $newClaims);
+                }
                 $mergedClaimsJson = json_encode($mergedClaims);
                 if ($mergedClaimsJson) {
                     $params['claims'] = $mergedClaimsJson;
