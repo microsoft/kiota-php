@@ -242,6 +242,25 @@ class InMemoryBackingStoreTest extends TestCase
         $this->assertEquals([], $first->getBackingStore()->enumerate());
         $this->assertEquals([], $second->getBackingStore()->enumerate());
     }
+
+    public function testSerializationResetAndSubsequentEditLifecycle(): void
+    {
+        $model = new SampleBackedModel(10, 'Alice');
+        $store = $model->getBackingStore();
+
+        $store->setReturnOnlyChangedValues(true);
+        $this->assertEquals(['age' => 10, 'name' => 'Alice'], $store->enumerate());
+
+        // Simulate post-serialization reset performed by BackingStoreSerializationWriterProxyFactory
+        $store->setReturnOnlyChangedValues(false);
+        $store->setIsInitializationCompleted(true);
+
+        $store->setReturnOnlyChangedValues(true);
+        $this->assertEquals([], $store->enumerate());
+
+        $model->setAge(11);
+        $this->assertEquals(['age' => 11], $store->enumerate());
+    }
 }
 
 class SampleBackedModel implements BackedModel
