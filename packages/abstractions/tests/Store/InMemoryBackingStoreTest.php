@@ -185,6 +185,82 @@ class InMemoryBackingStoreTest extends TestCase
         $this->assertEquals(2, sizeof(array_keys($this->backingStore->get('user')[0]->getBackingStore()->enumerate())));
         $this->assertEquals(2, sizeof(array_keys($this->backingStore->get('user')[1]->getBackingStore()->enumerate())));
     }
+
+    public function testSetIsInitializationCompletedTrueClearsDirtyFlags(): void
+    {
+        $this->backingStore->set('name', 'Alice');
+        $this->backingStore->set('age', 30);
+
+        $this->backingStore->setIsInitializationCompleted(true);
+        $this->backingStore->setReturnOnlyChangedValues(true);
+
+        $this->assertNull($this->backingStore->get('name'));
+        $this->assertEquals([], $this->backingStore->enumerate());
+
+        $this->backingStore->set('name', 'Bob');
+        $this->assertEquals(['name' => 'Bob'], $this->backingStore->enumerate());
+    }
+
+    public function testSetIsInitializationCompletedFalseMarksExistingEntriesDirty(): void
+    {
+        $this->backingStore->setIsInitializationCompleted(false);
+        $this->backingStore->set('name', 'Alice');
+        $this->backingStore->setIsInitializationCompleted(true);
+        $this->backingStore->setReturnOnlyChangedValues(true);
+
+        $this->assertEquals([], $this->backingStore->enumerate());
+
+        $this->backingStore->setIsInitializationCompleted(false);
+        $this->assertEquals(['name' => 'Alice'], $this->backingStore->enumerate());
+    }
+
+    public function testSetIsInitializationCompletedClearsNestedModelDirtyState(): void
+    {
+        $nested = new SampleBackedModel(10, 'Alice');
+        $this->backingStore->set('user', $nested);
+        $this->backingStore->setIsInitializationCompleted(true);
+
+        $this->backingStore->setReturnOnlyChangedValues(true);
+        $nested->getBackingStore()->setReturnOnlyChangedValues(true);
+
+        $this->assertEquals([], $this->backingStore->enumerate());
+        $this->assertEquals([], $nested->getBackingStore()->enumerate());
+    }
+
+    public function testSetIsInitializationCompletedClearsNestedCollectionDirtyState(): void
+    {
+        $first = new SampleBackedModel(10, 'Alice');
+        $second = new SampleBackedModel(20, 'Bob');
+        $this->backingStore->set('users', [$first, $second]);
+        $this->backingStore->setIsInitializationCompleted(true);
+
+        $this->backingStore->setReturnOnlyChangedValues(true);
+        $first->getBackingStore()->setReturnOnlyChangedValues(true);
+        $second->getBackingStore()->setReturnOnlyChangedValues(true);
+
+        $this->assertEquals([], $this->backingStore->enumerate());
+        $this->assertEquals([], $first->getBackingStore()->enumerate());
+        $this->assertEquals([], $second->getBackingStore()->enumerate());
+    }
+
+    public function testSerializationResetAndSubsequentEditLifecycle(): void
+    {
+        $model = new SampleBackedModel(10, 'Alice');
+        $store = $model->getBackingStore();
+
+        $store->setReturnOnlyChangedValues(true);
+        $this->assertEquals(['age' => 10, 'name' => 'Alice'], $store->enumerate());
+
+        // Simulate post-serialization reset performed by BackingStoreSerializationWriterProxyFactory
+        $store->setReturnOnlyChangedValues(false);
+        $store->setIsInitializationCompleted(true);
+
+        $store->setReturnOnlyChangedValues(true);
+        $this->assertEquals([], $store->enumerate());
+
+        $model->setAge(11);
+        $this->assertEquals(['age' => 11], $store->enumerate());
+    }
 }
 
 class SampleBackedModel implements BackedModel
