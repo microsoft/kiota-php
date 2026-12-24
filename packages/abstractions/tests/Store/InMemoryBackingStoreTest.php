@@ -226,6 +226,22 @@ class InMemoryBackingStoreTest extends TestCase
         $this->assertEquals([], $this->backingStore->enumerate());
         $this->assertEquals([], $nested->getBackingStore()->enumerate());
     }
+
+    public function testSetIsInitializationCompletedClearsNestedCollectionDirtyState(): void
+    {
+        $first = new SampleBackedModel(10, 'Alice');
+        $second = new SampleBackedModel(20, 'Bob');
+        $this->backingStore->set('users', [$first, $second]);
+        $this->backingStore->setIsInitializationCompleted(true);
+
+        $this->backingStore->setReturnOnlyChangedValues(true);
+        $first->getBackingStore()->setReturnOnlyChangedValues(true);
+        $second->getBackingStore()->setReturnOnlyChangedValues(true);
+
+        $this->assertEquals([], $this->backingStore->enumerate());
+        $this->assertEquals([], $first->getBackingStore()->enumerate());
+        $this->assertEquals([], $second->getBackingStore()->enumerate());
+    }
 }
 
 class SampleBackedModel implements BackedModel
