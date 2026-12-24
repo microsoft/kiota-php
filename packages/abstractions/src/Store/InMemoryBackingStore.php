@@ -78,8 +78,9 @@ class InMemoryBackingStore implements BackingStore
     public function enumerate(): array {
         $result = [];
 
-        foreach ($this->store as $key => $value) {
+        foreach (array_keys($this->store) as $key) {
             $this->checkCollectionSizeChanged($key);
+            $value = $this->store[$key];
             if (!$this->returnOnlyChangedValues || $value[0]) {
                 $result[$key] = $value[1];
             }
