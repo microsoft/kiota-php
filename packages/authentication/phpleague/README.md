@@ -23,6 +23,21 @@ run `composer require microsoft/kiota-authentication-phpleague` or add the follo
     }
 }
 ```
+## Sharing an access-token cache
+
+Providers partition cache entries by token endpoint, tenant and identity, grant type, resource, and scopes.
+Scope order and duplicate scopes do not affect the cache key. Sharing a token request context does not
+change another provider's cached identity. Existing context cache keys, including custom keys, are
+preserved as identity components rather than used as complete cache keys, including during refresh.
+
+Context-only cache entries (including entries added with `InMemoryAccessTokenCache::withToken()`) are
+not used by access-token providers because they do not identify the token's authority or scopes.
+To preload a token, initialize the context's identity with `setCacheKey($token)`, construct the provider
+with explicit scopes, and call
+`$cache->persistAccessToken($provider->getCacheKey(), $token)`.
+The provider's `getCacheKey()` returns `null` until its identity and scopes are known; when scopes
+are omitted, they are inferred from the first request URL.
+
 ## Contributing
 
 This project welcomes contributions and suggestions. This project welcomes contributions and suggestions. Issues and pull requests should be made against the [kiota-php](https://github.com/microsoft/kiota-php/) repository.
