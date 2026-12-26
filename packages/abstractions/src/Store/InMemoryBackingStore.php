@@ -78,8 +78,9 @@ class InMemoryBackingStore implements BackingStore
     public function enumerate(): array {
         $result = [];
 
-        foreach ($this->store as $key => $value) {
+        foreach (array_keys($this->store) as $key) {
             $this->checkCollectionSizeChanged($key);
+            $value = $this->store[$key];
             if (!$this->returnOnlyChangedValues || $value[0]) {
                 $result[$key] = $value[1];
             }
@@ -124,17 +125,19 @@ class InMemoryBackingStore implements BackingStore
     public function setIsInitializationCompleted(bool $value): void {
         $this->isInitializationCompleted = $value;
         // Update existing values in store
-        foreach ($this->store as $key => $storedValue) {
-            $storedValue[0] = !$storedValue[0];
+        foreach (array_keys($this->store) as $key) {
+            $storedValue = $this->store[$key];
+            $this->store[$key][0] = !$value;
             if ($storedValue[1] instanceof BackedModel && $storedValue[1]->getBackingStore()) {
                 $storedValue[1]->getBackingStore()->setIsInitializationCompleted($value);
             }
             if (is_array($storedValue[1])) {
-                array_map(function ($item) use ($value) {
+                foreach ($storedValue[1] as $item) {
                     if ($item instanceof BackedModel && $item->getBackingStore()) {
                         $item->getBackingStore()->setIsInitializationCompleted($value);
                     }
-                }, $storedValue[1]);
+                }
+                $this->store[$key][2] = count($storedValue[1]);
             }
         }
     }
