@@ -152,12 +152,25 @@ class RedirectHandler
                         if (($options['cookies'] ?? null) instanceof CookieJarInterface) {
                             $options['cookies'] = self::withoutOutgoingCookies($options['cookies']);
                         }
+                        // Guzzle 7 stream handlers send raw stream-context headers instead of request headers.
+                        $streamContext = $options['stream_context'] ?? null;
+                        if (is_array($streamContext) && is_array($streamContext['http'] ?? null)) {
+                            unset($streamContext['http']['header']);
+                            $options['stream_context'] = $streamContext;
+                        }
                     }
                     if ($stripProxyCredentials) {
                         foreach ([
                             'CURLOPT_PROXYUSERPWD',
                             'CURLOPT_PROXYUSERNAME',
                             'CURLOPT_PROXYPASSWORD',
+                            'CURLOPT_PROXY_SSLCERT',
+                            'CURLOPT_PROXY_SSLCERT_BLOB',
+                            'CURLOPT_PROXY_SSLKEY',
+                            'CURLOPT_PROXY_SSLKEY_BLOB',
+                            'CURLOPT_PROXY_KEYPASSWD',
+                            'CURLOPT_PROXY_TLSAUTH_USERNAME',
+                            'CURLOPT_PROXY_TLSAUTH_PASSWORD',
                         ] as $name) {
                             if (defined($name)) {
                                 unset($options['curl'][constant($name)]);
@@ -169,15 +182,22 @@ class RedirectHandler
                             unset($options['curl'][\CURLOPT_PROXYHEADER]);
                         }
                         if (defined('CURLOPT_HTTPHEADER') && is_array($options['curl'][\CURLOPT_HTTPHEADER] ?? null)) {
-                            $options['curl'][\CURLOPT_HTTPHEADER] = array_values(array_filter(
-                                $options['curl'][\CURLOPT_HTTPHEADER],
-                                static function ($header): bool {
-                                    if (!is_string($header) && !$header instanceof \Stringable) {
-                                        return true;
-                                    }
-                                    return preg_match('/^\s*Proxy-Authorization\s*[:;]/i', (string) $header) !== 1;
-                                }
-                            ));
+                            $options['curl'][\CURLOPT_HTTPHEADER] = self::withoutProxyAuthorizationLines(
+                                $options['curl'][\CURLOPT_HTTPHEADER]
+                            );
+                        }
+                        $streamContext = $options['stream_context'] ?? null;
+                        if (is_array($streamContext) && is_array($streamContext['http'] ?? null)) {
+                            $streamHeaders = $streamContext['http']['header'] ?? null;
+                            if (is_array($streamHeaders)) {
+                                $streamContext['http']['header'] = self::withoutProxyAuthorizationLines($streamHeaders);
+                            } elseif (is_string($streamHeaders)) {
+                                $streamContext['http']['header'] = implode(
+                                    "\r\n",
+                                    self::withoutProxyAuthorizationLines([$streamHeaders])
+                                );
+                            }
+                            $options['stream_context'] = $streamContext;
                         }
                     }
                 }
@@ -228,6 +248,31 @@ class RedirectHandler
             $request = $request->withoutHeader($header);
         }
         return $request;
+    }
+
+    /**
+     * @param array<mixed> $headers
+     * @return array<mixed>
+     */
+    private static function withoutProxyAuthorizationLines(array $headers): array
+    {
+        $filtered = [];
+        foreach ($headers as $header) {
+            if (!is_string($header) && !$header instanceof \Stringable) {
+                $filtered[] = $header;
+                continue;
+            }
+            // A single entry can contain several CRLF-separated header lines.
+            $lines = preg_split('/\r\n|\r|\n/', (string) $header) ?: [];
+            $lines = array_filter(
+                $lines,
+                static fn(string $line): bool => preg_match('/^\s*Proxy-Authorization\s*[:;]/i', $line) !== 1
+            );
+            if ($lines !== []) {
+                $filtered[] = implode("\r\n", $lines);
+            }
+        }
+        return $filtered;
     }
 
     /**

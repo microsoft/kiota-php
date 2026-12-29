@@ -47,10 +47,12 @@ The callback receives the redirected request, the preceding URI, and the target 
 the `additionalSensitiveHeaders` policy, so it must handle all custom authentication headers used
 by the application. It must return the modified immutable request without changing its URI.
 Scheme, bearer-token, cookie, and proxy protections still apply; removed headers stay removed
-throughout the redirect chain.
+throughout the redirect chain. Credentials that will be removed are stripped before the callback runs.
 
-Raw cURL header lists are not carried across origin or proxy changes. Use request headers
-for headers managed by the redirect callback.
+Raw cURL header lists and Guzzle 7 stream-context headers are not carried across origin changes,
+and their `Proxy-Authorization` lines are removed when proxy credentials are not retained. Proxy
+client certificates and TLS-auth credentials are cleared with other proxy credentials.
+Use request headers for headers managed by the redirect callback.
 On Guzzle 7, origin changes use an isolated, empty native cURL cookie store.
 After an origin change, cookies from a Guzzle cookie jar are not sent; response cookies are still stored.
 

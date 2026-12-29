@@ -687,6 +687,19 @@ class RedirectHandlerTest extends TestCase
             CURLOPT_PROXYUSERNAME => 'test-user',
             CURLOPT_PROXYPASSWORD => 'test-password',
         ];
+        foreach ([
+            'CURLOPT_PROXY_SSLCERT' => 'proxy-client.pem',
+            'CURLOPT_PROXY_SSLCERT_BLOB' => 'proxy-client-cert',
+            'CURLOPT_PROXY_SSLKEY' => 'proxy-client.key',
+            'CURLOPT_PROXY_SSLKEY_BLOB' => 'proxy-client-key',
+            'CURLOPT_PROXY_KEYPASSWD' => 'test-key-password',
+            'CURLOPT_PROXY_TLSAUTH_USERNAME' => 'test-tls-user',
+            'CURLOPT_PROXY_TLSAUTH_PASSWORD' => 'test-tls-password',
+        ] as $name => $value) {
+            if (defined($name)) {
+                $credentials[constant($name)] = $value;
+            }
+        }
         if (defined('CURLOPT_PROXYHEADER')) {
             $credentials[CURLOPT_PROXYHEADER] = ['Proxy-Authorization: Basic test-proxy-token'];
         }
@@ -869,6 +882,56 @@ class RedirectHandlerTest extends TestCase
         return [
             'direct' => [''],
             'SOCKS' => ['socks5://proxy.example:1080'],
+        ];
+    }
+
+    /**
+     * @dataProvider streamContextHeaderRedirects
+     * @param string|array<string> $headers
+     * @param string|array<string>|null $expectedHeaders
+     */
+    public function testStreamContextHeadersFollowRedirectPolicy(
+        string $location,
+        string $proxy,
+        $headers,
+        $expectedHeaders
+    ): void {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+
+        $client->get('https://example.com/start', [
+            'stream_context' => ['http' => ['header' => $headers], 'ssl' => ['verify_peer' => true]],
+        ]);
+
+        $this->assertSame($headers, $history[0]['options']['stream_context']['http']['header']);
+        $this->assertTrue($history[1]['options']['stream_context']['ssl']['verify_peer']);
+        if ($expectedHeaders === null) {
+            $this->assertArrayNotHasKey('header', $history[1]['options']['stream_context']['http']);
+        } else {
+            $this->assertSame($expectedHeaders, $history[1]['options']['stream_context']['http']['header']);
+        }
+    }
+
+    public static function streamContextHeaderRedirects(): array
+    {
+        $headers = "Authorization: Bearer test-token\r\nproxy-authorization: Basic test-proxy-token\r\nX-Custom: example";
+        $proxy = 'http://proxy.example:8080';
+        return [
+            'cross origin' => ['https://other.example/next', $proxy, $headers, null],
+            'same origin and proxy' => ['/next', $proxy, $headers, $headers],
+            'same origin without proxy' => ['/next', '', $headers, "Authorization: Bearer test-token\r\nX-Custom: example"],
+            'header list without proxy' => [
+                '/next',
+                '',
+                ['Proxy-Authorization: Basic test-proxy-token', 'X-Custom: example'],
+                ['X-Custom: example'],
+            ],
         ];
     }
 
