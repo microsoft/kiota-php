@@ -488,6 +488,88 @@ class RedirectHandlerTest extends TestCase
     }
 
     /**
+     * @dataProvider nativeCookieRedirects
+     */
+    public function testNativeCookieStateFollowsOrigin(
+        string $location,
+        bool $keepCookies,
+        bool $configureCookies = true
+    ): void {
+        if (!defined('CURLOPT_COOKIELIST')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(307, ['Location' => '/final']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+        $cookieOptions = $configureCookies ? [
+            CURLOPT_COOKIELIST => 'Set-Cookie: session=test-session; path=/',
+            CURLOPT_COOKIEFILE => 'test-cookies.txt',
+            CURLOPT_COOKIEJAR => 'test-cookie-jar.txt',
+            CURLOPT_COOKIESESSION => true,
+            CURLOPT_SHARE => curl_share_init(),
+        ] : [];
+        $curlOptions = $cookieOptions + [CURLOPT_CONNECTTIMEOUT => 3];
+
+        $client->get('https://example.com/start', ['curl' => $curlOptions]);
+
+        $this->assertSame($curlOptions, $history[0]['options']['curl']);
+        foreach (array_slice($history, 1) as $hop) {
+            $forwarded = $hop['options']['curl'];
+            $this->assertSame(3, $forwarded[CURLOPT_CONNECTTIMEOUT]);
+            if ($keepCookies) {
+                $this->assertSame($curlOptions, $forwarded);
+                continue;
+            }
+            foreach ([CURLOPT_COOKIEFILE, CURLOPT_COOKIEJAR, CURLOPT_COOKIESESSION] as $option) {
+                $this->assertArrayNotHasKey($option, $forwarded);
+            }
+            if (ClientInterface::MAJOR_VERSION < 8) {
+                $this->assertSame('ALL', $forwarded[CURLOPT_COOKIELIST]);
+                $this->assertArrayHasKey(CURLOPT_SHARE, $forwarded);
+                $this->assertNotNull($forwarded[CURLOPT_SHARE]);
+                $this->assertNotSame($cookieOptions[CURLOPT_SHARE] ?? null, $forwarded[CURLOPT_SHARE]);
+                $this->assertLessThan(
+                    array_search(CURLOPT_COOKIELIST, array_keys($forwarded), true),
+                    array_search(CURLOPT_SHARE, array_keys($forwarded), true)
+                );
+                $share = curl_share_init();
+                curl_share_setopt($share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);
+                $pooled = curl_init();
+                $observer = curl_init();
+                curl_setopt($pooled, CURLOPT_SHARE, $share);
+                curl_setopt($observer, CURLOPT_SHARE, $share);
+                curl_setopt($pooled, CURLOPT_COOKIELIST, "example.com\tFALSE\t/\tFALSE\t0\tsession\ttest-session");
+                $this->assertCount(1, curl_getinfo($observer, CURLINFO_COOKIELIST));
+
+                curl_reset($pooled);
+                curl_setopt_array($pooled, $forwarded);
+
+                $this->assertSame([], curl_getinfo($pooled, CURLINFO_COOKIELIST));
+                $this->assertCount(1, curl_getinfo($observer, CURLINFO_COOKIELIST));
+            } else {
+                $this->assertArrayNotHasKey(CURLOPT_COOKIELIST, $forwarded);
+                $this->assertArrayNotHasKey(CURLOPT_SHARE, $forwarded);
+            }
+        }
+    }
+
+    public static function nativeCookieRedirects(): array
+    {
+        return [
+            'same origin' => ['https://example.com/next', true],
+            'different host' => ['https://other.example/next', false],
+            'different port' => ['https://example.com:8443/next', false],
+            'pooled state without cookie options' => ['https://other.example/next', false, false],
+        ];
+    }
+
+    /**
      * @dataProvider curlProxyRedirects
      */
     public function testCurlCredentialsFollowProxyIdentity(

@@ -51,6 +51,7 @@ throughout the redirect chain.
 
 Raw cURL header lists are not carried across origin or proxy changes. Use request headers
 for headers managed by the redirect callback.
+On Guzzle 7, origin changes use an isolated, empty native cURL cookie store.
 
 ```php
 use Microsoft\Kiota\Http\KiotaClientFactory;

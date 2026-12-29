@@ -134,6 +134,7 @@ class RedirectHandler
                                 unset($options['curl'][constant($name)]);
                             }
                         }
+                        $options = self::resetNativeCookieOptions($options, ClientInterface::MAJOR_VERSION);
                     }
                     $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
                     if ($stripProxyCredentials) {
@@ -197,6 +198,39 @@ class RedirectHandler
             }
         );
         return $redirectHandler($request, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>
+     */
+    private static function resetNativeCookieOptions(array $options, int $guzzleMajorVersion): array
+    {
+        $curlOptions = $options['curl'] ?? [];
+        if (!is_array($curlOptions)) {
+            throw new \InvalidArgumentException('cURL options must be an array.');
+        }
+        foreach ([
+            'CURLOPT_COOKIELIST',
+            'CURLOPT_COOKIEFILE',
+            'CURLOPT_COOKIEJAR',
+            'CURLOPT_COOKIESESSION',
+            'CURLOPT_SHARE',
+        ] as $name) {
+            if (defined($name)) {
+                unset($curlOptions[constant($name)]);
+            }
+        }
+        // Guzzle 8 rejects native cookie-engine options.
+        if ($guzzleMajorVersion < 8 && defined('CURLOPT_COOKIELIST')) {
+            if (defined('CURLOPT_SHARE')) {
+                // Detach shared cookies before clearing the handle's private cookie store.
+                $curlOptions[\CURLOPT_SHARE] = curl_share_init();
+            }
+            $curlOptions[\CURLOPT_COOKIELIST] = 'ALL';
+        }
+        $options['curl'] = $curlOptions;
+        return $options;
     }
 
     private static function isRedirectStatusCode(int $statusCode, int $guzzleMajorVersion): bool
