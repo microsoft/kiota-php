@@ -354,6 +354,56 @@ class RedirectHandlerTest extends TestCase
     }
 
     /**
+     * @dataProvider callbackCredentialViews
+     * @param array<string> $locations
+     * @param array<array<string, bool>> $expectedViews
+     */
+    public function testCallbackOnlySeesCredentialsThatCanBeSent(array $locations, string $proxy, array $expectedViews): void
+    {
+        $views = [];
+        $responses = array_map(static fn(string $location): Response => new Response(302, ['Location' => $location]), $locations);
+        $responses[] = new Response(200);
+        $stack = new HandlerStack(new MockHandler($responses));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(
+            allowRedirectOnSchemeChange: true,
+            scrubSensitiveHeaders: static function (RequestInterface $request) use (&$views): RequestInterface {
+                $view = [];
+                foreach (['Authorization', 'Cookie', 'Proxy-Authorization'] as $header) {
+                    $view[$header] = $request->hasHeader($header);
+                }
+                $views[] = $view;
+                return $request;
+            }
+        )));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+
+        $client->get('http://example.com/start', ['headers' => [
+            'Authorization' => 'Bearer test-token',
+            'Cookie' => 'session=test-session',
+            'Proxy-Authorization' => 'Basic test-proxy-token',
+        ]]);
+
+        $this->assertSame($expectedViews, $views);
+    }
+
+    public static function callbackCredentialViews(): array
+    {
+        $all = ['Authorization' => true, 'Cookie' => true, 'Proxy-Authorization' => true];
+        $proxyOnly = ['Authorization' => false, 'Cookie' => false, 'Proxy-Authorization' => true];
+        $originOnly = ['Authorization' => true, 'Cookie' => true, 'Proxy-Authorization' => false];
+        return [
+            'same origin' => [['http://example.com/next'], 'http://proxy.example:8080', [$all]],
+            'scheme upgrade' => [['https://example.com/next'], 'http://proxy.example:8080', [$proxyOnly]],
+            'later same-origin hop' => [
+                ['https://example.com/next', 'https://example.com/end'],
+                'http://proxy.example:8080',
+                [$proxyOnly, $proxyOnly],
+            ],
+            'without proxy' => [['http://example.com/next'], '', [$originOnly]],
+        ];
+    }
+
+    /**
      * @dataProvider originChanges
      */
     public function testOriginChangeRemovesSensitiveHeaders(string $uri, string $location, bool $allowSchemeChange): void

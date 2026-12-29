@@ -96,6 +96,16 @@ class RedirectHandler
                     foreach ($removedHeaders as $header) {
                         $request = $request->withoutHeader($header);
                     }
+                    $stripSensitiveHeaders = $stripSensitiveHeaders || self::isOriginChange($previousUri, $request->getUri());
+                    $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
+                    $stripProxyAuthorization = $stripProxyCredentials
+                        || ($proxy !== null && !str_starts_with($proxy, 'http://') && !str_starts_with($proxy, 'https://'));
+                    // Strip before the callback so it only sees credentials that can still be sent.
+                    $request = self::withoutCredentialHeaders(
+                        $request,
+                        $stripSensitiveHeaders ? $sensitiveHeaders : [],
+                        $stripProxyAuthorization
+                    );
                     if ($scrubSensitiveHeaders !== null) {
                         $unscrubbedRequest = $request;
                         $request = self::scrubCustomHeaders($scrubSensitiveHeaders, $request, $previousUri);
@@ -117,11 +127,13 @@ class RedirectHandler
                             $request = $request->withoutHeader($header);
                         }
                     }
-                    $stripSensitiveHeaders = $stripSensitiveHeaders || self::isOriginChange($previousUri, $request->getUri());
+                    // Strip again so the callback cannot restore credentials.
+                    $request = self::withoutCredentialHeaders(
+                        $request,
+                        $stripSensitiveHeaders ? $sensitiveHeaders : [],
+                        $stripProxyAuthorization
+                    );
                     if ($stripSensitiveHeaders) {
-                        foreach ($sensitiveHeaders as $header) {
-                            $request = $request->withoutHeader($header);
-                        }
                         unset($options['auth']);
                         foreach ([
                             'CURLOPT_HTTPAUTH',
@@ -141,7 +153,6 @@ class RedirectHandler
                             $options['cookies'] = self::withoutOutgoingCookies($options['cookies']);
                         }
                     }
-                    $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
                     if ($stripProxyCredentials) {
                         foreach ([
                             'CURLOPT_PROXYUSERPWD',
@@ -153,10 +164,7 @@ class RedirectHandler
                             }
                         }
                     }
-                    if ($stripProxyCredentials
-                        || ($proxy !== null && !str_starts_with($proxy, 'http://') && !str_starts_with($proxy, 'https://'))
-                    ) {
-                        $request = $request->withoutHeader('Proxy-Authorization');
+                    if ($stripProxyAuthorization) {
                         if (defined('CURLOPT_PROXYHEADER')) {
                             unset($options['curl'][\CURLOPT_PROXYHEADER]);
                         }
@@ -203,6 +211,23 @@ class RedirectHandler
             }
         );
         return $redirectHandler($request, $options);
+    }
+
+    /**
+     * @param array<string> $headers
+     */
+    private static function withoutCredentialHeaders(
+        RequestInterface $request,
+        array $headers,
+        bool $stripProxyAuthorization
+    ): RequestInterface {
+        if ($stripProxyAuthorization) {
+            $headers[] = 'Proxy-Authorization';
+        }
+        foreach ($headers as $header) {
+            $request = $request->withoutHeader($header);
+        }
+        return $request;
     }
 
     /**
