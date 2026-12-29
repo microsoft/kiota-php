@@ -319,7 +319,38 @@ class RedirectHandler
         if ($proxyParts === false) {
             return null;
         }
-        return strtolower($proxyUri->getScheme()) . '://' . strtolower($proxyUri->getHost())
+        $proxyScheme = strtolower($proxyUri->getScheme());
+        if ($proxyScheme === 'http' && defined('CURLOPT_PROXYTYPE') && array_key_exists(\CURLOPT_PROXYTYPE, $curlOptions)) {
+            $proxyType = $curlOptions[\CURLOPT_PROXYTYPE];
+            if (!is_scalar($proxyType) && $proxyType !== null) {
+                return null;
+            }
+            $nativeScheme = null;
+            foreach ([
+                'CURLPROXY_HTTP' => 'http',
+                'CURLPROXY_HTTP_1_0' => 'http',
+                'CURLPROXY_HTTPS' => 'https',
+                'CURLPROXY_HTTPS2' => 'https',
+                'CURLPROXY_HTTPS3' => 'https',
+                'CURLPROXY_SOCKS4' => 'socks4',
+                'CURLPROXY_SOCKS4A' => 'socks4a',
+                'CURLPROXY_SOCKS5' => 'socks5',
+                'CURLPROXY_SOCKS5_HOSTNAME' => 'socks5h',
+            ] as $name => $scheme) {
+                if (defined($name) && (int) $proxyType === constant($name)) {
+                    $nativeScheme = $scheme;
+                    break;
+                }
+            }
+            if ($nativeScheme === null) {
+                return null;
+            }
+            // HTTP/native SOCKS precedence differs between libcurl versions.
+            if (!str_contains($proxy, '://') || str_starts_with($nativeScheme, 'socks')) {
+                $proxyScheme = $nativeScheme;
+            }
+        }
+        return $proxyScheme . '://' . strtolower($proxyUri->getHost())
             . ':' . ($proxyParts['port'] ?? 'default')
             . '/' . $proxyUri->getUserInfo();
     }

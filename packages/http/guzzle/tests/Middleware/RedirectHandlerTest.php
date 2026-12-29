@@ -699,6 +699,75 @@ class RedirectHandlerTest extends TestCase
         ];
     }
 
+    /**
+     * @dataProvider nativeProxyTypes
+     */
+    public function testNativeProxyTypeControlsHttpProxyHeaders(
+        string $proxy,
+        string $proxyTypeName,
+        bool $keepHttpHeaders,
+        bool $stringType = false
+    ): void {
+        if (!defined('CURLOPT_PROXYTYPE') || !defined($proxyTypeName)) {
+            $this->markTestSkipped('The configured cURL proxy type is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => '/next']),
+            new Response(307, ['Location' => '/final']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+        $proxyType = $stringType ? (string) constant($proxyTypeName) : constant($proxyTypeName);
+        $rawHeaders = ['Proxy-Authorization: Basic test-proxy-token', 'X-Custom: example'];
+        $curlOptions = [
+            CURLOPT_PROXYTYPE => $proxyType,
+            CURLOPT_PROXYUSERPWD => 'test-user:test-password',
+            CURLOPT_HTTPHEADER => $rawHeaders,
+        ];
+        if (defined('CURLOPT_PROXYHEADER')) {
+            $curlOptions[CURLOPT_PROXYHEADER] = ['Proxy-Authorization: Basic test-proxy-token'];
+        }
+
+        $client->get('https://example.com/start', [
+            'headers' => ['Proxy-Authorization' => 'Basic test-proxy-token'],
+            'curl' => $curlOptions,
+        ]);
+
+        $this->assertSame($curlOptions, $history[0]['options']['curl']);
+        foreach (array_slice($history, 1) as $hop) {
+            $this->assertSame($keepHttpHeaders, $hop['request']->hasHeader('Proxy-Authorization'));
+            $this->assertSame(
+                $keepHttpHeaders ? $rawHeaders : ['X-Custom: example'],
+                $hop['options']['curl'][CURLOPT_HTTPHEADER]
+            );
+            $this->assertSame('test-user:test-password', $hop['options']['curl'][CURLOPT_PROXYUSERPWD]);
+            $this->assertSame($proxyType, $hop['options']['curl'][CURLOPT_PROXYTYPE]);
+            if (defined('CURLOPT_PROXYHEADER')) {
+                $this->assertSame($keepHttpHeaders, array_key_exists(CURLOPT_PROXYHEADER, $hop['options']['curl']));
+            }
+        }
+    }
+
+    public static function nativeProxyTypes(): array
+    {
+        $cases = [
+            'native HTTP' => ['proxy.example:1080', 'CURLPROXY_HTTP', true],
+            'native HTTP 1.0' => ['proxy.example:1080', 'CURLPROXY_HTTP_1_0', true],
+            'native HTTPS' => ['proxy.example:1080', 'CURLPROXY_HTTPS', true],
+            'explicit HTTP with native SOCKS' => ['http://proxy.example:1080', 'CURLPROXY_SOCKS5', false],
+            'explicit HTTPS overrides native SOCKS' => ['https://proxy.example:1080', 'CURLPROXY_SOCKS5', true],
+            'explicit SOCKS overrides native HTTP' => ['socks5h://proxy.example:1080', 'CURLPROXY_HTTP', false],
+        ];
+        foreach (['CURLPROXY_SOCKS4', 'CURLPROXY_SOCKS4A', 'CURLPROXY_SOCKS5', 'CURLPROXY_SOCKS5_HOSTNAME'] as $name) {
+            $cases[$name] = ['proxy.example:1080', $name, false];
+            $cases[$name . ' numeric string'] = ['proxy.example:1080', $name, false, true];
+        }
+        return $cases;
+    }
+
     public function testRequestProxyOverrideDoesNotLeakToSubsequentRequests(): void
     {
         $history = [];
