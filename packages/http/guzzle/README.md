@@ -26,7 +26,7 @@ run `composer require microsoft/kiota-http-guzzle` or add the following to your 
 ### HTTP middleware order
 
 The default Guzzle stack runs URL replacement, query parameter name decoding, User-Agent configuration,
-Guzzle redirects, retries, and header inspection in that order. The first three prepare the initial
+Kiota redirects, retries, and header inspection in that order. The first three prepare the initial
 request only; a server-provided redirect target goes straight to the per-hop retry and inspection handlers.
 
 Generated clients authenticate in the request adapter, and Guzzle handles response decompression. For
@@ -34,6 +34,56 @@ arbitrary requests, place any custom authentication middleware after User-Agent.
 remains opt-in: insert `KiotaMiddleware::compression()` with
 `$stack->before('kiotaRedirectHandler', KiotaMiddleware::compression())` on the default stack, after any
 custom authentication middleware.
+
+### Redirect authentication headers
+
+By default, redirects cannot change the URI scheme. Origin changes remove `Authorization`, `Cookie`,
+`X-API-Key`, and `Ocp-Apim-Subscription-Key`. `Proxy-Authorization` is retained only for the same
+identified active proxy. `RedirectOption` supports additional sensitive header names and a custom
+header-scrubbing callback for APIs that intentionally redirect to another trusted origin.
+
+The callback receives the redirected request, the preceding URI, and the target URI. It replaces
+the `additionalSensitiveHeaders` policy, so it must handle all custom authentication headers used
+by the application. It must return the modified immutable request without changing its URI.
+Scheme, bearer-token, cookie, and proxy protections still apply; removed headers stay removed
+throughout the redirect chain.
+
+```php
+use Microsoft\Kiota\Http\KiotaClientFactory;
+use Microsoft\Kiota\Http\Middleware\Options\RedirectOption;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\UriInterface;
+
+$option = new RedirectOption(
+    scrubSensitiveHeaders: static function (
+        RequestInterface $request,
+        UriInterface $previousUri,
+        UriInterface $redirectUri
+    ): RequestInterface {
+        $sameOrigin = $previousUri->getScheme() === $redirectUri->getScheme()
+            && strcasecmp($previousUri->getHost(), $redirectUri->getHost()) === 0
+            && ($previousUri->getPort() ?? ($previousUri->getScheme() === 'https' ? 443 : 80))
+                === ($redirectUri->getPort() ?? ($redirectUri->getScheme() === 'https' ? 443 : 80));
+        $trustedOrigin = $redirectUri->getScheme() === 'https'
+            && strcasecmp($redirectUri->getHost(), 'api-new.example.com') === 0
+            && ($redirectUri->getPort() ?? 443) === 443;
+
+        if (!$sameOrigin && !$trustedOrigin) {
+            return $request->withoutHeader('X-API-Key')
+                ->withoutHeader('Ocp-Apim-Subscription-Key');
+        }
+        return $request;
+    }
+);
+
+KiotaClientFactory::create()->get('https://api.example.com/resource', [
+    RedirectOption::class => $option,
+    'headers' => ['X-API-Key' => 'example-key'],
+]);
+```
+
+Options can also be configured on a custom stack with `KiotaMiddleware::redirect($option)`.
+Setting the callback to `null` restores the configured sensitive-header list.
 
 ## Contributing
 

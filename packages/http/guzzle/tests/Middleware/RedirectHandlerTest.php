@@ -1,0 +1,746 @@
+<?php
+
+namespace Microsoft\Kiota\Http\Test\Middleware;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\BadResponseException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\TooManyRedirectsException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\Promise;
+use GuzzleHttp\ProxyOptions;
+use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
+use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
+use Microsoft\Kiota\Http\Middleware\Options\RedirectOption;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\UriInterface;
+
+class RedirectHandlerTest extends TestCase
+{
+    /**
+     * @dataProvider callbackDestinations
+     */
+    public function testCustomCallbackKeepsApiKeyOnlyForTrustedOrigin(string $destination, bool $keepKey): void
+    {
+        $history = [];
+        $calls = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => $destination]),
+            new Response(200),
+        ]));
+        $option = new RedirectOption(
+            scrubSensitiveHeaders: static function (
+                RequestInterface $request,
+                UriInterface $previousUri,
+                UriInterface $redirectUri
+            ) use (&$calls): RequestInterface {
+                $calls[] = [(string) $previousUri, (string) $redirectUri];
+                $trusted = $redirectUri->getScheme() === 'https'
+                    && strcasecmp($redirectUri->getHost(), 'trusted.example') === 0
+                    && ($redirectUri->getPort() ?? 443) === 443;
+                return $trusted ? $request : $request->withoutHeader('X-API-Key');
+            }
+        );
+        $stack->push(KiotaMiddleware::redirect($option));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+
+        $response = $client->get('https://example.com/start', [
+            'headers' => [
+                'X-API-Key' => 'test-key',
+                'Authorization' => 'Bearer test-token',
+                'Cookie' => 'session=test-session',
+                'Proxy-Authorization' => 'Basic test-proxy-token',
+                'Accept' => 'application/json',
+            ],
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame([['https://example.com/start', $destination]], $calls);
+        $this->assertSame($keepKey ? 'test-key' : '', $history[1]['request']->getHeaderLine('X-API-Key'));
+        $this->assertFalse($history[1]['request']->hasHeader('Authorization'));
+        $this->assertFalse($history[1]['request']->hasHeader('Cookie'));
+        $this->assertFalse($history[1]['request']->hasHeader('Proxy-Authorization'));
+        $this->assertSame('application/json', $history[1]['request']->getHeaderLine('Accept'));
+    }
+
+    public static function callbackDestinations(): array
+    {
+        return [
+            'trusted origin' => ['https://trusted.example/end', true],
+            'untrusted host' => ['https://untrusted.example/end', false],
+            'different port' => ['https://trusted.example:8443/end', false],
+            'deceptive host suffix' => ['https://trusted.example.evil.invalid/end', false],
+        ];
+    }
+
+    public function testCustomCallbackCannotRestorePreviouslyRemovedApiKey(): void
+    {
+        $history = [];
+        $calls = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://untrusted.example/first']),
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+        ]));
+        $option = new RedirectOption();
+        $option->setScrubSensitiveHeaders(static function (
+            RequestInterface $request,
+            UriInterface $previousUri,
+            UriInterface $redirectUri
+        ) use (&$calls): RequestInterface {
+            $calls[] = [(string) $previousUri, $request->hasHeader('X-API-Key')];
+            return $redirectUri->getHost() === 'trusted.example'
+                ? $request->withHeader('X-API-Key', 'test-key')
+                : $request->withoutHeader('X-API-Key');
+        });
+        $stack->push(KiotaMiddleware::redirect($option));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $client->get('https://example.com/start', ['headers' => ['X-API-Key' => 'test-key']]);
+
+        $this->assertSame([
+            ['https://example.com/start', true],
+            ['https://untrusted.example/first', false],
+        ], $calls);
+        $this->assertFalse($history[1]['request']->hasHeader('X-API-Key'));
+        $this->assertFalse($history[2]['request']->hasHeader('X-API-Key'));
+    }
+
+    /**
+     * @dataProvider callbackHeaderChanges
+     */
+    public function testCallbackHeaderChangesPersistAcrossRedirectHops(array $headers): void
+    {
+        $history = [];
+        $calls = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://trusted.example/first']),
+            new Response(302, ['Location' => '/second']),
+            new Response(302, ['Location' => 'https://untrusted.example/end']),
+            new Response(200),
+        ]));
+        $option = new RedirectOption(scrubSensitiveHeaders: static function (
+            RequestInterface $request,
+            UriInterface $previousUri,
+            UriInterface $redirectUri
+        ) use (&$calls): RequestInterface {
+            $calls[] = $request->getHeader('X-API-Key');
+            if ($redirectUri->getHost() !== 'trusted.example') {
+                return $request->withoutHeader('X-API-Key');
+            }
+            return $previousUri->getHost() !== 'trusted.example'
+                ? $request->withHeader('X-API-Key', ['trusted-key', 'second-key-value'])
+                : $request;
+        });
+        $stack->push(KiotaMiddleware::redirect($option));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $this->assertSame(200, $client->get('https://source.example/start', ['headers' => $headers])->getStatusCode());
+
+        $this->assertSame([
+            $headers['X-API-Key'] ?? [],
+            ['trusted-key', 'second-key-value'],
+            ['trusted-key', 'second-key-value'],
+        ], $calls);
+        $this->assertSame(['trusted-key', 'second-key-value'], $history[1]['request']->getHeader('X-API-Key'));
+        $this->assertSame(['trusted-key', 'second-key-value'], $history[2]['request']->getHeader('X-API-Key'));
+        $this->assertFalse($history[3]['request']->hasHeader('X-API-Key'));
+    }
+
+    public static function callbackHeaderChanges(): array
+    {
+        return [
+            'replace existing header' => [['X-API-Key' => ['source-only-key']]],
+            'add new header' => [[]],
+        ];
+    }
+
+    public function testPersistedCallbackHeadersRespectGuzzleManagedHeaders(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => 'https://trusted.example/first']),
+            new Response(303, ['Location' => '/second']),
+            new Response(200),
+        ]));
+        $option = new RedirectOption(scrubSensitiveHeaders: static function (
+            RequestInterface $request,
+            UriInterface $previousUri
+        ): RequestInterface {
+            return $previousUri->getHost() === 'source.example'
+                ? $request->withHeader('X-API-Key', 'trusted-key')
+                    ->withHeader('Content-Length', '3')
+                    ->withHeader('Referer', 'https://source.example/private')
+                    ->withHeader('Host', 'custom.example')
+                : $request;
+        });
+        $stack->push(KiotaMiddleware::redirect($option));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $client->post('https://source.example/start', ['body' => 'abc']);
+
+        $this->assertSame('3', $history[1]['request']->getHeaderLine('Content-Length'));
+        $this->assertSame('https://source.example/private', $history[1]['request']->getHeaderLine('Referer'));
+        $this->assertSame('custom.example', $history[1]['request']->getHeaderLine('Host'));
+        $this->assertSame('GET', $history[2]['request']->getMethod());
+        $this->assertSame('', (string) $history[2]['request']->getBody());
+        $this->assertFalse($history[2]['request']->hasHeader('Content-Length'));
+        $this->assertFalse($history[2]['request']->hasHeader('Referer'));
+        $this->assertSame('trusted.example', $history[2]['request']->getHeaderLine('Host'));
+        $this->assertSame('trusted-key', $history[2]['request']->getHeaderLine('X-API-Key'));
+    }
+
+    /**
+     * @dataProvider nonRedirectStatusCodes
+     */
+    public function testNonRedirectStatusCodesUseGuzzleRules(int $statusCode): void
+    {
+        $mockHandler = new MockHandler([
+            new Response($statusCode, ['Location' => 'http://example.com/unused']),
+            new Response(200),
+        ]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect());
+        $client = new Client(['handler' => $stack]);
+
+        if (ClientInterface::MAJOR_VERSION < 8) {
+            // Guzzle 7 follows all 3xx responses with Location.
+            $this->expectException(BadResponseException::class);
+            try {
+                $client->get('https://example.com/start');
+            } finally {
+                $this->assertCount(1, $mockHandler);
+            }
+        } else {
+            $response = $client->get('https://example.com/start');
+            $this->assertSame($statusCode, $response->getStatusCode());
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public static function nonRedirectStatusCodes(): array
+    {
+        return [
+            '300' => [300],
+            '304' => [304],
+            '305' => [305],
+            '306' => [306],
+            '309' => [309],
+        ];
+    }
+
+    public function testRequestCallbackOverridesGlobalPolicyWithoutLeaking(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+        $option = new RedirectOption();
+        $option->setScrubSensitiveHeaders(static fn(RequestInterface $request): RequestInterface => $request);
+        $options = ['headers' => ['X-API-Key' => 'test-key']];
+
+        $client->get('https://example.com/start', $options + [RedirectOption::class => $option]);
+        $client->get('https://example.com/start', $options);
+
+        $this->assertSame('test-key', $history[1]['request']->getHeaderLine('X-API-Key'));
+        $this->assertFalse($history[3]['request']->hasHeader('X-API-Key'));
+    }
+
+    public function testClearingCallbackRestoresDefaultScrubbing(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+        ]));
+        $option = new RedirectOption(scrubSensitiveHeaders: static fn(RequestInterface $request): RequestInterface => $request);
+        $option->setScrubSensitiveHeaders(null);
+        $stack->push(KiotaMiddleware::redirect($option));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $client->get('https://example.com/start', ['headers' => ['X-API-Key' => 'test-key']]);
+
+        $this->assertFalse($history[1]['request']->hasHeader('X-API-Key'));
+    }
+
+    public function testCallbackDoesNotRunForBlockedDowngrade(): void
+    {
+        $called = false;
+        $mockHandler = new MockHandler([
+            new Response(307, ['Location' => 'http://trusted.example/end']),
+            new Response(200),
+        ]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(
+            scrubSensitiveHeaders: static function (RequestInterface $request) use (&$called): RequestInterface {
+                $called = true;
+                return $request;
+            }
+        )));
+        $client = new Client(['handler' => $stack]);
+
+        $this->expectException(BadResponseException::class);
+        try {
+            $client->get('https://example.com/start');
+        } finally {
+            $this->assertFalse($called);
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public function testCallbackCannotChangeRedirectDestination(): void
+    {
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+        ]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(
+            scrubSensitiveHeaders: static fn(RequestInterface $request): RequestInterface =>
+                $request->withUri(new \GuzzleHttp\Psr7\Uri('http://untrusted.example/end'))
+        )));
+        $client = new Client(['handler' => $stack]);
+
+        $this->expectException(RequestException::class);
+        try {
+            $client->get('https://example.com/start');
+        } finally {
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public function testCallbackCannotRestoreMandatoryCredentials(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://trusted.example/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(
+            scrubSensitiveHeaders: static fn(RequestInterface $request): RequestInterface =>
+                $request->withHeader('Authorization', 'Bearer test-token')
+                    ->withHeader('Cookie', 'session=test-session')
+                    ->withHeader('Proxy-Authorization', 'Basic test-proxy-token')
+        )));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+
+        $client->get('https://example.com/start');
+
+        foreach (['Authorization', 'Cookie', 'Proxy-Authorization'] as $header) {
+            $this->assertFalse($history[1]['request']->hasHeader($header));
+        }
+    }
+
+    /**
+     * @dataProvider originChanges
+     */
+    public function testOriginChangeRemovesSensitiveHeaders(string $uri, string $location, bool $allowSchemeChange): void
+    {
+        $history = [];
+        $headers = [
+            'Authorization' => 'Bearer test-token',
+            'Cookie' => 'session=test-session',
+            'Proxy-Authorization' => 'Basic test-proxy-token',
+            'X-API-Key' => 'test-api-key',
+            'x-CUSTOM-auth' => 'test-custom-token',
+        ];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption($allowSchemeChange, ['X-API-Key', 'X-Custom-Auth'])));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $response = $client->post($uri, [
+            'headers' => $headers + ['Accept' => 'application/json'],
+            'body' => '{"value":"test-payload"}',
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertCount(2, $history);
+        foreach ($headers as $name => $value) {
+            $this->assertSame($value, $history[0]['request']->getHeaderLine($name));
+            $this->assertFalse($history[1]['request']->hasHeader($name));
+        }
+        $this->assertSame('POST', $history[1]['request']->getMethod());
+        $this->assertSame('{"value":"test-payload"}', (string) $history[1]['request']->getBody());
+        $this->assertSame('application/json', $history[1]['request']->getHeaderLine('Accept'));
+    }
+
+    public static function originChanges(): array
+    {
+        return [
+            'host' => ['https://example.com/start', 'https://other.example/end', false],
+            'port' => ['https://example.com/start', 'https://example.com:8443/end', false],
+            'explicit downgrade with same port' => ['https://example.com:80/start', 'http://example.com/end', true],
+            'explicit upgrade with same port' => ['http://example.com:443/start', 'https://example.com/end', true],
+        ];
+    }
+
+    /**
+     * @dataProvider sameOrigins
+     */
+    public function testSameOriginPreservesCredentials(string $uri, string $location): void
+    {
+        $history = [];
+        $headers = [
+            'Authorization' => 'Bearer test-token',
+            'Cookie' => 'session=test-session',
+            'X-API-Key' => 'test-api-key',
+        ];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => $location]),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $this->assertSame(200, $client->get($uri, ['headers' => $headers])->getStatusCode());
+        foreach ($headers as $name => $value) {
+            $this->assertSame($value, $history[1]['request']->getHeaderLine($name));
+        }
+    }
+
+    public static function sameOrigins(): array
+    {
+        return [
+            'https default port and host case' => ['https://EXAMPLE.com:443/start', 'https://example.com/end'],
+            'http default port and host case' => ['http://EXAMPLE.com:80/start', 'http://example.com/end'],
+            'same nondefault port' => ['https://example.com:8443/start', 'https://example.com:8443/end'],
+        ];
+    }
+
+    /**
+     * @dataProvider proxyRedirects
+     */
+    public function testProxyCredentialsFollowProxyIdentity(
+        string $uri,
+        string $location,
+        $proxy,
+        bool $keepCredentials
+    ): void {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(true)));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+
+        $response = $client->get($uri, [
+            'headers' => [
+                'Proxy-Authorization' => 'Basic test-proxy-token',
+                'X-API-Key' => 'test-api-key',
+            ],
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame('Basic test-proxy-token', $history[0]['request']->getHeaderLine('Proxy-Authorization'));
+        $this->assertSame($keepCredentials, $history[1]['request']->hasHeader('Proxy-Authorization'));
+        if ($keepCredentials) {
+            $this->assertSame('Basic test-proxy-token', $history[1]['request']->getHeaderLine('Proxy-Authorization'));
+        }
+        if ($uri !== $location && str_contains($location, 'other.example')) {
+            $this->assertFalse($history[1]['request']->hasHeader('X-API-Key'));
+        }
+    }
+
+    public static function proxyRedirects(): array
+    {
+        $same = 'https://example.com/start';
+        $other = 'https://other.example/end';
+        $proxy = 'http://proxy.example:8080';
+        return [
+            'same proxy across origins' => [$same, $other, $proxy, true],
+            'same proxy same origin' => [$same, 'https://example.com/end', $proxy, true],
+            'no proxy same origin' => [$same, 'https://example.com/end', '', false],
+            'no proxy cross origin' => [$same, $other, '', false],
+            'bypassed target' => [$same, $other, ['https' => $proxy, 'no' => ['other.example']], false],
+            'bypassed source' => [$same, $other, ['https' => $proxy, 'no' => ['example.com']], false],
+            'domain suffix bypass' => [$same, 'https://api.other.example/end', ['https' => $proxy, 'no' => ['.other.example']], false],
+            'all bypassed' => [$same, $other, ['https' => $proxy, 'no' => ['*']], false],
+            'different scheme proxies' => [$same, 'http://other.example/end', ['https' => $proxy, 'http' => 'http://second-proxy.example:8080'], false],
+            'same scheme proxies' => [$same, 'http://other.example/end', ['https' => $proxy, 'http' => $proxy], true],
+            'proxy host case' => [$same, 'http://other.example/end', ['https' => $proxy, 'http' => 'http://PROXY.example:8080'], true],
+            'different proxy ports' => [$same, 'http://other.example/end', ['https' => $proxy, 'http' => 'http://proxy.example:9090'], false],
+            'no proxy for target scheme' => [$same, 'http://other.example/end', ['https' => $proxy], false],
+            'unmatched bypass' => [$same, $other, ['https' => $proxy, 'no' => ['unrelated.example']], true],
+            'port-qualified bypass follows transport rules' => [
+                $same,
+                $other,
+                ['https' => $proxy, 'no' => ['other.example:443']],
+                !method_exists(ProxyOptions::class, 'isUriInNoProxy'),
+            ],
+            'CIDR bypass' => [$same, 'https://192.168.1.10/end', ['https' => $proxy, 'no' => ['192.168.0.0/16']], false],
+            'IPv6 bypass' => [$same, 'https://[::1]/end', ['https' => $proxy, 'no' => ['::1']], false],
+            'same proxy without scheme' => [$same, 'http://other.example/end', ['https' => 'proxy.example:8080', 'http' => $proxy], true],
+        ];
+    }
+
+    public function testRequestProxyOverrideDoesNotLeakToSubsequentRequests(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => '/first']),
+            new Response(200),
+            new Response(302, ['Location' => '/second']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => 'http://proxy.example:8080']);
+        $options = ['headers' => ['Proxy-Authorization' => 'Basic test-token']];
+
+        $client->get('https://example.com/start', $options + ['proxy' => '']);
+        $client->get('https://example.com/start', $options);
+
+        $this->assertFalse($history[1]['request']->hasHeader('Proxy-Authorization'));
+        $this->assertSame('Basic test-token', $history[3]['request']->getHeaderLine('Proxy-Authorization'));
+    }
+
+    public function testUnresolvedCurlProxyOverrideDoesNotForwardProxyCredentials(): void
+    {
+        if (!defined('CURLOPT_PROXY')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => '/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => 'http://proxy.example:8080']);
+
+        $client->get('https://example.com/start', [
+            'headers' => ['Proxy-Authorization' => 'Basic test-token'],
+            'curl' => [CURLOPT_PROXY => 'http://different-proxy.example:8080'],
+        ]);
+
+        $this->assertFalse($history[1]['request']->hasHeader('Proxy-Authorization'));
+    }
+
+    public function testProxyCredentialsStayRemovedAfterBypassedHop(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://internal.example/first']),
+            new Response(302, ['Location' => 'https://example.com/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => [
+            'https' => 'http://proxy.example:8080',
+            'no' => ['internal.example'],
+        ]]);
+
+        $client->get('https://example.com/start', ['headers' => ['Proxy-Authorization' => 'Basic test-token']]);
+
+        $this->assertFalse($history[1]['request']->hasHeader('Proxy-Authorization'));
+        $this->assertFalse($history[2]['request']->hasHeader('Proxy-Authorization'));
+    }
+
+    /**
+     * @dataProvider invalidLocations
+     */
+    public function testRejectsMalformedOrDisallowedLocation(string $location): void
+    {
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(307);
+        $response->method('hasHeader')->with('Location')->willReturn(true);
+        $response->method('getHeaderLine')->with('Location')->willReturn($location);
+        $mockHandler = new MockHandler([$response, new Response(200)]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(true)));
+        $handler = $stack->resolve();
+
+        $this->expectException(BadResponseException::class);
+        try {
+            $handler(new Request('GET', 'https://example.com/start'), [
+                'allow_redirects' => ['protocols' => ['http', 'https', 'ftp', 'file', 'javascript']],
+            ])->wait();
+        } finally {
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public static function invalidLocations(): array
+    {
+        return [
+            'backslash authority' => ['https://example.com\\@other.example/end'],
+            'backslash path' => ['https://example.com/a\\b'],
+            'embedded tab' => ["https://example.com/a\tb"],
+            'null character' => ["https://example.com/a\0b"],
+            'line break' => ["https://example.com/a\r\nb"],
+            'delete character' => ["https://example.com/a\x7Fb"],
+            'ftp' => ['ftp://example.com/end'],
+            'file' => ['file:///private.txt'],
+            'javascript' => ['javascript:alert(1)'],
+        ];
+    }
+
+    public function testSchemePinnedByDefaultAndPerRequestOverrideDoesNotLeak(): void
+    {
+        $mockHandler = new MockHandler([
+            new Response(307, ['Location' => 'https://example.com/end']),
+            new Response(200),
+            new Response(307, ['Location' => 'https://example.com/end']),
+            new Response(200),
+        ]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect());
+        $client = new Client(['handler' => $stack]);
+        $requestOption = new RedirectOption();
+        $requestOption->setAllowRedirectOnSchemeChange(true);
+
+        $this->assertSame(200, $client->get('http://example.com/start', [
+            RedirectOption::class => $requestOption,
+        ])->getStatusCode());
+
+        $this->expectException(BadResponseException::class);
+        try {
+            $client->get('http://example.com/start');
+        } finally {
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public function testPerRequestSensitiveHeadersDoNotLeak(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://other.example/end']),
+            new Response(200),
+            new Response(302, ['Location' => 'https://other.example/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(false, [])));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+        $requestOption = new RedirectOption();
+        $requestOption->setAdditionalSensitiveHeaders(['X-Custom-Auth']);
+        $options = ['headers' => ['X-Custom-Auth' => 'test-token']];
+
+        $client->get('https://example.com/start', $options + [RedirectOption::class => $requestOption]);
+        $client->get('https://example.com/start', $options);
+
+        $this->assertFalse($history[1]['request']->hasHeader('X-Custom-Auth'));
+        $this->assertSame('test-token', $history[3]['request']->getHeaderLine('X-Custom-Auth'));
+    }
+
+    public function testCredentialsAreNotRestoredWhenRedirectReturnsToOriginalOrigin(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://other.example/end']),
+            new Response(302, ['Location' => 'https://example.com/end']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $client->get('https://example.com/start', ['headers' => ['X-API-Key' => 'test-key']]);
+
+        $this->assertFalse($history[1]['request']->hasHeader('X-API-Key'));
+        $this->assertFalse($history[2]['request']->hasHeader('X-API-Key'));
+    }
+
+    public function testCredentialsAreNotRestoredOnLaterSameOriginHop(): void
+    {
+        $history = [];
+        $headers = [
+            'Authorization' => 'Bearer test-token',
+            'Cookie' => 'session=test-session',
+            'Proxy-Authorization' => 'Basic test-proxy-token',
+            'X-API-Key' => 'test-api-key',
+        ];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(302, ['Location' => 'https://other.example/first']),
+            new Response(302, ['Location' => 'https://other.example/second']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack]);
+
+        $client->get('https://example.com/start', ['headers' => $headers]);
+
+        foreach (array_keys($headers) as $name) {
+            $this->assertFalse($history[1]['request']->hasHeader($name));
+            $this->assertFalse($history[2]['request']->hasHeader($name));
+        }
+    }
+
+    public function testRedirectLimitIsPreserved(): void
+    {
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => '/first']),
+            new Response(302, ['Location' => '/second']),
+            new Response(200),
+        ]);
+        $stack = new HandlerStack($mockHandler);
+        $stack->push(KiotaMiddleware::redirect());
+        $client = new Client(['handler' => $stack]);
+
+        $this->expectException(TooManyRedirectsException::class);
+        try {
+            $client->get('https://example.com/start', ['allow_redirects' => ['max' => 1]]);
+        } finally {
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    public function testConcurrentRedirectsKeepIndependentOrigins(): void
+    {
+        $first = new Promise();
+        $second = new Promise();
+        $requests = [];
+        $stack = new HandlerStack(static function (RequestInterface $request) use ($first, $second, &$requests) {
+            $uri = (string) $request->getUri();
+            $requests[$uri] = $request;
+            if ($uri === 'https://first.example/start') {
+                return $first;
+            }
+            if ($uri === 'https://second.example/start') {
+                return $second;
+            }
+            return Create::promiseFor(new Response(200));
+        });
+        $stack->push(KiotaMiddleware::redirect());
+        $client = new Client(['handler' => $stack]);
+        $firstRequest = $client->getAsync('https://first.example/start', ['headers' => ['X-API-Key' => 'first-key']]);
+        $secondRequest = $client->getAsync('https://second.example/start', ['headers' => ['X-API-Key' => 'second-key']]);
+
+        $first->resolve(new Response(302, ['Location' => '/end']));
+        $second->resolve(new Response(302, ['Location' => '/end']));
+
+        $this->assertSame(200, $firstRequest->wait()->getStatusCode());
+        $this->assertSame(200, $secondRequest->wait()->getStatusCode());
+        $this->assertSame('first-key', $requests['https://first.example/end']->getHeaderLine('X-API-Key'));
+        $this->assertSame('second-key', $requests['https://second.example/end']->getHeaderLine('X-API-Key'));
+    }
+}

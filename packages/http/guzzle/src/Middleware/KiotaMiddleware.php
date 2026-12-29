@@ -12,6 +12,7 @@ use Microsoft\Kiota\Http\Middleware\Options\ChaosOption;
 use Microsoft\Kiota\Http\Middleware\Options\CompressionOption;
 use Microsoft\Kiota\Http\Middleware\Options\HeadersInspectionHandlerOption;
 use Microsoft\Kiota\Http\Middleware\Options\ParametersDecodingOption;
+use Microsoft\Kiota\Http\Middleware\Options\RedirectOption;
 use Microsoft\Kiota\Http\Middleware\Options\RetryOption;
 use Microsoft\Kiota\Http\Middleware\Options\TelemetryOption;
 use Microsoft\Kiota\Http\Middleware\Options\UrlReplaceOption;
@@ -29,6 +30,16 @@ use Microsoft\Kiota\Http\Middleware\Options\UserAgentHandlerOption;
  */
 class KiotaMiddleware
 {
+    /**
+     * Configurable redirect middleware.
+     */
+    public static function redirect(?RedirectOption $redirectOption = null): callable
+    {
+        return static function (callable $handler) use ($redirectOption): RedirectHandler {
+            return new RedirectHandler($handler, $redirectOption);
+        };
+    }
+
     /**
      * Middleware that retries requests for 429,503 and 504 response status codes (by default) while respecting the Retry-After response header
      * Configurable using {@link RetryOption}

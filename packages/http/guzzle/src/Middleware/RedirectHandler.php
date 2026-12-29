@@ -1,0 +1,293 @@
+<?php
+/**
+ * Copyright (c) Microsoft Corporation.  All Rights Reserved.
+ * Licensed under the MIT License.  See License in the project root
+ * for license information.
+ */
+
+namespace Microsoft\Kiota\Http\Middleware;
+
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\BadResponseException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
+use GuzzleHttp\RedirectMiddleware;
+use Microsoft\Kiota\Http\Middleware\Options\RedirectOption;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\UriInterface;
+
+/**
+ * Applies Kiota's redirect options while retaining Guzzle's redirect behavior.
+ */
+class RedirectHandler
+{
+    public const HANDLER_NAME = 'kiotaRedirectHandler';
+
+    /**
+     * @var callable(RequestInterface, array<string, mixed>): PromiseInterface
+     */
+    private $nextHandler;
+
+    private RedirectOption $redirectOption;
+
+    public function __construct(callable $nextHandler, ?RedirectOption $redirectOption = null)
+    {
+        $this->nextHandler = $nextHandler;
+        $this->redirectOption = $redirectOption ?? new RedirectOption();
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function __invoke(RequestInterface $request, array $options): PromiseInterface
+    {
+        $redirectOption = $this->redirectOption;
+        if (isset($options[RedirectOption::class]) && $options[RedirectOption::class] instanceof RedirectOption) {
+            $redirectOption = $options[RedirectOption::class];
+        }
+        $allowSchemeChange = $redirectOption->getAllowRedirectOnSchemeChange();
+        $scrubSensitiveHeaders = $redirectOption->getScrubSensitiveHeaders();
+        $sensitiveHeaders = array_merge(
+            ['Authorization', 'Cookie'],
+            $scrubSensitiveHeaders === null ? $redirectOption->getAdditionalSensitiveHeaders() : []
+        );
+        $sensitiveHeaders = array_values(array_filter(
+            $sensitiveHeaders,
+            static fn(string $header): bool => strcasecmp($header, 'Proxy-Authorization') !== 0
+        ));
+        $nextHandler = $this->nextHandler;
+        $previousUri = $request->getUri();
+        $initialRequest = true;
+        $stripSensitiveHeaders = false;
+        $stripProxyCredentials = false;
+        $previousProxy = self::getProxyIdentity($previousUri, $options);
+        $removedHeaders = [];
+        $modifiedHeaders = [];
+
+        // Keep redirect state local to this invocation so concurrent requests cannot share it.
+        $redirectHandler = new RedirectMiddleware(
+            /**
+             * @param array<string, mixed> $options
+             */
+            static function (RequestInterface $request, array $options) use (
+                $nextHandler,
+                &$previousUri,
+                &$initialRequest,
+                &$stripSensitiveHeaders,
+                &$stripProxyCredentials,
+                &$previousProxy,
+                &$removedHeaders,
+                &$modifiedHeaders,
+                $scrubSensitiveHeaders,
+                $allowSchemeChange,
+                $sensitiveHeaders
+            ): PromiseInterface {
+                $proxy = self::getProxyIdentity($request->getUri(), $options);
+                if (!$initialRequest) {
+                    self::validateScheme($previousUri, $request->getUri(), $allowSchemeChange, $request);
+                    foreach ($modifiedHeaders as [$header, $values]) {
+                        $request = $request->withHeader($header, $values);
+                    }
+                    foreach ($removedHeaders as $header) {
+                        $request = $request->withoutHeader($header);
+                    }
+                    if ($scrubSensitiveHeaders !== null) {
+                        $unscrubbedRequest = $request;
+                        $request = self::scrubCustomHeaders($scrubSensitiveHeaders, $request, $previousUri);
+                        foreach (array_keys($unscrubbedRequest->getHeaders()) as $header) {
+                            if (!$request->hasHeader($header)) {
+                                $removedHeaders[strtolower($header)] = $header;
+                                unset($modifiedHeaders[strtolower($header)]);
+                            }
+                        }
+                        foreach ($request->getHeaders() as $header => $values) {
+                            // Guzzle manages destination, referrer and body-framing headers on each hop.
+                            if (!in_array(strtolower($header), ['host', 'referer', 'content-length', 'transfer-encoding'], true)
+                                && $values !== $unscrubbedRequest->getHeader($header)
+                            ) {
+                                $modifiedHeaders[strtolower($header)] = [$header, $values];
+                            }
+                        }
+                        foreach ($removedHeaders as $header) {
+                            $request = $request->withoutHeader($header);
+                        }
+                    }
+                    $stripSensitiveHeaders = $stripSensitiveHeaders || self::isOriginChange($previousUri, $request->getUri());
+                    if ($stripSensitiveHeaders) {
+                        foreach ($sensitiveHeaders as $header) {
+                            $request = $request->withoutHeader($header);
+                        }
+                        unset($options['auth']);
+                        if (defined('CURLOPT_HTTPAUTH') && defined('CURLOPT_USERPWD')) {
+                            unset($options['curl'][\CURLOPT_HTTPAUTH], $options['curl'][\CURLOPT_USERPWD]);
+                        }
+                    }
+                    $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
+                    if ($stripProxyCredentials) {
+                        $request = $request->withoutHeader('Proxy-Authorization');
+                    }
+                }
+                $initialRequest = false;
+                $previousUri = $request->getUri();
+                $previousProxy = $proxy;
+
+                return $nextHandler($request, $options)->then(
+                    static function (ResponseInterface $response) use ($request, $options, $allowSchemeChange): ResponseInterface {
+                        $redirects = $options['allow_redirects'] ?? false;
+                        $statusCode = $response->getStatusCode();
+                        if (!is_array($redirects) || empty($redirects['max'])
+                            || !self::isRedirectStatusCode($statusCode, ClientInterface::MAJOR_VERSION)
+                            || !$response->hasHeader('Location')
+                        ) {
+                            return $response;
+                        }
+                        $location = $response->getHeaderLine('Location');
+                        if (str_contains($location, '\\') || preg_match('/[\x00-\x1F\x7F]/', $location) === 1) {
+                            throw new BadResponseException('Redirect Location contains a backslash or control character.', $request, $response);
+                        }
+                        try {
+                            $uri = UriResolver::resolve($request->getUri(), new Uri($location));
+                        } catch (\InvalidArgumentException $exception) {
+                            throw new BadResponseException('Redirect Location is invalid.', $request, $response, $exception);
+                        }
+                        self::validateScheme($request->getUri(), $uri, $allowSchemeChange, $request, $response);
+                        return $response;
+                    }
+                );
+            }
+        );
+        return $redirectHandler($request, $options);
+    }
+
+    private static function isRedirectStatusCode(int $statusCode, int $guzzleMajorVersion): bool
+    {
+        return $guzzleMajorVersion >= 8
+            ? in_array($statusCode, [301, 302, 303, 307, 308], true)
+            : $statusCode >= 300 && $statusCode < 400;
+    }
+
+    /**
+     * @param callable(RequestInterface, UriInterface, UriInterface): RequestInterface $callback
+     */
+    private static function scrubCustomHeaders(
+        callable $callback,
+        RequestInterface $request,
+        UriInterface $previousUri
+    ): RequestInterface {
+        $uri = $request->getUri();
+        $scrubbedRequest = $callback($request, $previousUri, $uri);
+        if ((string) $scrubbedRequest->getUri() !== (string) $uri) {
+            throw new RequestException('The redirect header callback must not change the request URI.', $request);
+        }
+        return $scrubbedRequest;
+    }
+
+    private static function validateScheme(
+        UriInterface $previousUri,
+        UriInterface $uri,
+        bool $allowSchemeChange,
+        RequestInterface $request,
+        ?ResponseInterface $response = null
+    ): void {
+        $scheme = strtolower($uri->getScheme());
+        $error = null;
+        if (!in_array($scheme, ['http', 'https'], true)) {
+            $error = 'Redirect URI must use HTTP or HTTPS.';
+        } elseif (!$allowSchemeChange && strtolower($previousUri->getScheme()) !== $scheme) {
+            $error = 'Redirecting to a different URI scheme is not allowed.';
+        }
+        if ($error !== null) {
+            if ($response !== null) {
+                throw new BadResponseException($error, $request, $response);
+            }
+            throw new RequestException($error, $request);
+        }
+    }
+
+    private static function isOriginChange(UriInterface $previousUri, UriInterface $uri): bool
+    {
+        return strtolower($previousUri->getScheme()) !== strtolower($uri->getScheme())
+            || strtolower($previousUri->getHost()) !== strtolower($uri->getHost())
+            || self::getEffectivePort($previousUri) !== self::getEffectivePort($uri);
+    }
+
+    private static function getEffectivePort(UriInterface $uri): int
+    {
+        return $uri->getPort() ?? (strtolower($uri->getScheme()) === 'https' ? 443 : 80);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    private static function getProxyIdentity(UriInterface $uri, array $options): ?string
+    {
+        // Low-level cURL overrides can change routing independently of Guzzle's proxy option.
+        $curlOptions = $options['curl'] ?? [];
+        if (!is_array($curlOptions)) {
+            return null;
+        }
+        foreach (['CURLOPT_PROXY', 'CURLOPT_NOPROXY', 'CURLOPT_PRE_PROXY'] as $name) {
+            if (defined($name) && isset($curlOptions[constant($name)])) {
+                return null;
+            }
+        }
+        $proxy = $options['proxy'] ?? null;
+        if (is_array($proxy)) {
+            $noProxy = $proxy['no'] ?? [];
+            if (is_string($noProxy)) {
+                $noProxy = preg_split('/[\s,]+/', $noProxy);
+            }
+            if (!is_array($noProxy)) {
+                return null;
+            }
+            foreach ($noProxy as $excluded) {
+                if (!is_string($excluded)) {
+                    return null;
+                }
+            }
+            if ($noProxy !== []) {
+                $uriMatcher = self::getProxyMatcher('GuzzleHttp\\ProxyOptions', 'isUriInNoProxy');
+                $hostMatcher = self::getProxyMatcher('GuzzleHttp\\Utils', 'isHostInNoProxy');
+                if ($uriMatcher !== null) {
+                    if ($uriMatcher($uri, $noProxy)) {
+                        return null;
+                    }
+                } elseif ($hostMatcher !== null) {
+                    if ($hostMatcher($uri->getHost(), $noProxy)) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
+            $proxy = $proxy[strtolower($uri->getScheme())] ?? null;
+        }
+        if (!is_string($proxy) || $proxy === '') {
+            return null;
+        }
+        try {
+            $proxyUri = new Uri(str_contains($proxy, '://') ? $proxy : 'http://' . $proxy);
+        } catch (\InvalidArgumentException $exception) {
+            return null;
+        }
+        if ($proxyUri->getHost() === '' || !in_array(strtolower($proxyUri->getScheme()), ['http', 'https'], true)) {
+            return null;
+        }
+        $proxyParts = parse_url(str_contains($proxy, '://') ? $proxy : 'http://' . $proxy);
+        if ($proxyParts === false) {
+            return null;
+        }
+        return strtolower($proxyUri->getScheme()) . '://' . strtolower($proxyUri->getHost())
+            . ':' . ($proxyParts['port'] ?? 'default')
+            . '/' . $proxyUri->getUserInfo();
+    }
+
+    private static function getProxyMatcher(string $className, string $method): ?callable
+    {
+        $matcher = [$className, $method];
+        return is_callable($matcher) ? $matcher : null;
+    }
+}
