@@ -191,6 +191,7 @@ class KiotaClientFactoryTest extends TestCase
         $client = KiotaClientFactory::createWithMiddleware($stack);
 
         $response = $client->get('https://graph.microsoft.com/v1.0/me', [
+            'proxy' => '',
             'headers' => $headers + ['Accept' => 'application/json'],
         ]);
 

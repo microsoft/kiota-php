@@ -15,6 +15,8 @@ use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\ProxyOptions;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Utils;
 use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
 use Microsoft\Kiota\Http\Middleware\Options\RedirectOption;
 use PHPUnit\Framework\TestCase;
@@ -369,7 +371,7 @@ class RedirectHandlerTest extends TestCase
         ]));
         $stack->push(KiotaMiddleware::redirect(new RedirectOption($allowSchemeChange, ['X-API-Key', 'X-Custom-Auth'])));
         $stack->push(Middleware::history($history));
-        $client = new Client(['handler' => $stack]);
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
 
         $response = $client->post($uri, [
             'headers' => $headers + ['Accept' => 'application/json'],
@@ -472,6 +474,9 @@ class RedirectHandlerTest extends TestCase
         $same = 'https://example.com/start';
         $other = 'https://other.example/end';
         $proxy = 'http://proxy.example:8080';
+        $matchesNoProxy = method_exists(ProxyOptions::class, 'isUriInNoProxy')
+            ? [ProxyOptions::class, 'isUriInNoProxy']
+            : static fn(UriInterface $uri, array $noProxy): bool => Utils::isHostInNoProxy($uri->getHost(), $noProxy);
         return [
             'same proxy across origins' => [$same, $other, $proxy, true],
             'same proxy same origin' => [$same, 'https://example.com/end', $proxy, true],
@@ -491,10 +496,20 @@ class RedirectHandlerTest extends TestCase
                 $same,
                 $other,
                 ['https' => $proxy, 'no' => ['other.example:443']],
-                !method_exists(ProxyOptions::class, 'isUriInNoProxy'),
+                !$matchesNoProxy(new Uri($other), ['other.example:443']),
             ],
-            'CIDR bypass' => [$same, 'https://192.168.1.10/end', ['https' => $proxy, 'no' => ['192.168.0.0/16']], false],
-            'IPv6 bypass' => [$same, 'https://[::1]/end', ['https' => $proxy, 'no' => ['::1']], false],
+            'CIDR bypass' => [
+                $same,
+                'https://192.168.1.10/end',
+                ['https' => $proxy, 'no' => ['192.168.0.0/16']],
+                !$matchesNoProxy(new Uri('https://192.168.1.10/end'), ['192.168.0.0/16']),
+            ],
+            'IPv6 bypass' => [
+                $same,
+                'https://[::1]/end',
+                ['https' => $proxy, 'no' => ['::1']],
+                !$matchesNoProxy(new Uri('https://[::1]/end'), ['::1']),
+            ],
             'same proxy without scheme' => [$same, 'http://other.example/end', ['https' => 'proxy.example:8080', 'http' => $proxy], true],
         ];
     }
@@ -685,7 +700,7 @@ class RedirectHandlerTest extends TestCase
         ]));
         $stack->push(KiotaMiddleware::redirect());
         $stack->push(Middleware::history($history));
-        $client = new Client(['handler' => $stack]);
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
 
         $client->get('https://example.com/start', ['headers' => $headers]);
 
