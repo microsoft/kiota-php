@@ -8,6 +8,8 @@
 namespace Microsoft\Kiota\Http\Middleware;
 
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Cookie\CookieJarInterface;
+use GuzzleHttp\Cookie\SetCookie;
 use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Promise\PromiseInterface;
@@ -135,6 +137,9 @@ class RedirectHandler
                             }
                         }
                         $options = self::resetNativeCookieOptions($options, ClientInterface::MAJOR_VERSION);
+                        if (($options['cookies'] ?? null) instanceof CookieJarInterface) {
+                            $options['cookies'] = self::withoutOutgoingCookies($options['cookies']);
+                        }
                     }
                     $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
                     if ($stripProxyCredentials) {
@@ -231,6 +236,61 @@ class RedirectHandler
         }
         $options['curl'] = $curlOptions;
         return $options;
+    }
+
+    /**
+     * Keeps storing response cookies in the caller's jar without sending its cookies.
+     */
+    private static function withoutOutgoingCookies(CookieJarInterface $cookieJar): CookieJarInterface
+    {
+        return new class($cookieJar) implements CookieJarInterface {
+            public function __construct(private CookieJarInterface $cookieJar)
+            {
+            }
+
+            public function withCookieHeader(RequestInterface $request): RequestInterface
+            {
+                return $request;
+            }
+
+            public function extractCookies(RequestInterface $request, ResponseInterface $response): void
+            {
+                $this->cookieJar->extractCookies($request, $response);
+            }
+
+            public function setCookie(SetCookie $cookie): bool
+            {
+                return $this->cookieJar->setCookie($cookie);
+            }
+
+            public function clear(?string $domain = null, ?string $path = null, ?string $name = null): void
+            {
+                $this->cookieJar->clear($domain, $path, $name);
+            }
+
+            public function clearSessionCookies(): void
+            {
+                $this->cookieJar->clearSessionCookies();
+            }
+
+            /**
+             * @return array<mixed>
+             */
+            public function toArray(): array
+            {
+                return $this->cookieJar->toArray();
+            }
+
+            public function getIterator(): \Traversable
+            {
+                return $this->cookieJar->getIterator();
+            }
+
+            public function count(): int
+            {
+                return $this->cookieJar->count();
+            }
+        };
     }
 
     private static function isRedirectStatusCode(int $statusCode, int $guzzleMajorVersion): bool

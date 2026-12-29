@@ -4,6 +4,7 @@ namespace Microsoft\Kiota\Http\Test\Middleware;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Cookie\CookieJar;
 use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Exception\TooManyRedirectsException;
@@ -566,6 +567,46 @@ class RedirectHandlerTest extends TestCase
             'different host' => ['https://other.example/next', false],
             'different port' => ['https://example.com:8443/next', false],
             'pooled state without cookie options' => ['https://other.example/next', false, false],
+        ];
+    }
+
+    /**
+     * @dataProvider cookieJarRedirects
+     */
+    public function testCookieJarFollowsOrigin(string $location, array $expectedCookies): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location, 'Set-Cookie' => 'redirected=test-value; Path=/']),
+            new Response(307, ['Location' => '/final']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::cookies());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+        $jar = CookieJar::fromArray(['session' => 'test-session'], 'example.com');
+
+        $client->get('https://example.com/start', ['cookies' => $jar]);
+
+        $this->assertSame(
+            $expectedCookies,
+            array_map(static fn(array $hop): string => $hop['request']->getHeaderLine('Cookie'), $history)
+        );
+        $this->assertSame($jar, $history[0]['options']['cookies']);
+        $this->assertSame('test-value', $jar->getCookieByName('redirected')?->getValue());
+        $this->assertSame('test-session', $jar->getCookieByName('session')?->getValue());
+    }
+
+    public static function cookieJarRedirects(): array
+    {
+        return [
+            'same origin' => [
+                'https://example.com/next',
+                ['session=test-session', 'session=test-session; redirected=test-value', 'session=test-session; redirected=test-value'],
+            ],
+            'different port' => ['https://example.com:8443/next', ['session=test-session', '', '']],
+            'different host' => ['https://other.example/next', ['session=test-session', '', '']],
         ];
     }
 
