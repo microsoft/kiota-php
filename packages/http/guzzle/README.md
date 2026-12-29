@@ -39,7 +39,8 @@ custom authentication middleware.
 
 By default, redirects cannot change the URI scheme. Origin changes remove `Authorization`, `Cookie`,
 `X-API-Key`, and `Ocp-Apim-Subscription-Key`. `Proxy-Authorization` is retained only for the same
-identified active proxy. `RedirectOption` supports additional sensitive header names and a custom
+identified active HTTP(S) proxy; native SOCKS credentials follow the SOCKS proxy identity.
+`RedirectOption` supports additional sensitive header names and a custom
 header-scrubbing callback for APIs that intentionally redirect to another trusted origin.
 
 The callback receives the redirected request, the preceding URI, and the target URI. It replaces
@@ -47,6 +48,9 @@ the `additionalSensitiveHeaders` policy, so it must handle all custom authentica
 by the application. It must return the modified immutable request without changing its URI.
 Scheme, bearer-token, cookie, and proxy protections still apply; removed headers stay removed
 throughout the redirect chain.
+
+Raw cURL header lists are not carried across origin or proxy changes. Use request headers
+for headers managed by the redirect callback.
 
 ```php
 use Microsoft\Kiota\Http\KiotaClientFactory;

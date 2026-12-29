@@ -121,20 +121,49 @@ class RedirectHandler
                             $request = $request->withoutHeader($header);
                         }
                         unset($options['auth']);
-                        if (defined('CURLOPT_HTTPAUTH') && defined('CURLOPT_USERPWD')) {
-                            unset($options['curl'][\CURLOPT_HTTPAUTH], $options['curl'][\CURLOPT_USERPWD]);
-                        }
-                        if (defined('CURLOPT_COOKIE')) {
-                            unset($options['curl'][\CURLOPT_COOKIE]);
+                        foreach ([
+                            'CURLOPT_HTTPAUTH',
+                            'CURLOPT_USERPWD',
+                            'CURLOPT_USERNAME',
+                            'CURLOPT_PASSWORD',
+                            'CURLOPT_XOAUTH2_BEARER',
+                            'CURLOPT_COOKIE',
+                            'CURLOPT_HTTPHEADER',
+                        ] as $name) {
+                            if (defined($name)) {
+                                unset($options['curl'][constant($name)]);
+                            }
                         }
                     }
                     $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
                     if ($stripProxyCredentials) {
-                        $request = $request->withoutHeader('Proxy-Authorization');
-                        foreach (['CURLOPT_PROXYUSERPWD', 'CURLOPT_PROXYUSERNAME', 'CURLOPT_PROXYPASSWORD'] as $name) {
+                        foreach ([
+                            'CURLOPT_PROXYUSERPWD',
+                            'CURLOPT_PROXYUSERNAME',
+                            'CURLOPT_PROXYPASSWORD',
+                        ] as $name) {
                             if (defined($name)) {
                                 unset($options['curl'][constant($name)]);
                             }
+                        }
+                    }
+                    if ($stripProxyCredentials
+                        || ($proxy !== null && !str_starts_with($proxy, 'http://') && !str_starts_with($proxy, 'https://'))
+                    ) {
+                        $request = $request->withoutHeader('Proxy-Authorization');
+                        if (defined('CURLOPT_PROXYHEADER')) {
+                            unset($options['curl'][\CURLOPT_PROXYHEADER]);
+                        }
+                        if (defined('CURLOPT_HTTPHEADER') && is_array($options['curl'][\CURLOPT_HTTPHEADER] ?? null)) {
+                            $options['curl'][\CURLOPT_HTTPHEADER] = array_values(array_filter(
+                                $options['curl'][\CURLOPT_HTTPHEADER],
+                                static function ($header): bool {
+                                    if (!is_string($header) && !$header instanceof \Stringable) {
+                                        return true;
+                                    }
+                                    return preg_match('/^\s*Proxy-Authorization\s*[:;]/i', (string) $header) !== 1;
+                                }
+                            ));
                         }
                     }
                 }
@@ -281,7 +310,9 @@ class RedirectHandler
         } catch (\InvalidArgumentException $exception) {
             return null;
         }
-        if ($proxyUri->getHost() === '' || !in_array(strtolower($proxyUri->getScheme()), ['http', 'https'], true)) {
+        if ($proxyUri->getHost() === ''
+            || !in_array(strtolower($proxyUri->getScheme()), ['http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'], true)
+        ) {
             return null;
         }
         $proxyParts = parse_url(str_contains($proxy, '://') ? $proxy : 'http://' . $proxy);

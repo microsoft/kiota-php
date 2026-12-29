@@ -434,9 +434,9 @@ class RedirectHandlerTest extends TestCase
     }
 
     /**
-     * @dataProvider curlCookieRedirects
+     * @dataProvider curlOriginRedirects
      */
-    public function testCurlCookieFollowsOrigin(string $location, bool $keepCookie): void
+    public function testCurlCredentialsFollowOrigin(string $location, bool $keepCredentials): void
     {
         if (!defined('CURLOPT_COOKIE')) {
             $this->markTestSkipped('The cURL extension is required for this test.');
@@ -447,36 +447,55 @@ class RedirectHandlerTest extends TestCase
             new Response(307, ['Location' => '/final']),
             new Response(200),
         ]));
-        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(true)));
         $stack->push(Middleware::history($history));
         $client = new Client(['handler' => $stack, 'proxy' => '']);
-        $curlOptions = [CURLOPT_COOKIE => 'session=test-session', CURLOPT_CONNECTTIMEOUT => 3];
+        $credentials = [
+            CURLOPT_COOKIE => 'session=test-session',
+            CURLOPT_HTTPAUTH => CURLAUTH_BASIC,
+            CURLOPT_USERPWD => 'test-user:test-password',
+            CURLOPT_USERNAME => 'test-user',
+            CURLOPT_PASSWORD => 'test-password',
+            CURLOPT_HTTPHEADER => ['X-API-Key: test-key'],
+        ];
+        if (defined('CURLOPT_XOAUTH2_BEARER')) {
+            $credentials[CURLOPT_XOAUTH2_BEARER] = 'test-token';
+        }
+        $curlOptions = $credentials + [CURLOPT_CONNECTTIMEOUT => 3];
 
         $client->get('https://example.com/start', ['curl' => $curlOptions]);
 
         $this->assertSame($curlOptions, $history[0]['options']['curl']);
         foreach (array_slice($history, 1) as $hop) {
-            $this->assertSame($keepCookie, array_key_exists(CURLOPT_COOKIE, $hop['options']['curl']));
-            if ($keepCookie) {
-                $this->assertSame('session=test-session', $hop['options']['curl'][CURLOPT_COOKIE]);
+            foreach ($credentials as $option => $value) {
+                $this->assertSame($keepCredentials, array_key_exists($option, $hop['options']['curl']));
+                if ($keepCredentials) {
+                    $this->assertSame($value, $hop['options']['curl'][$option]);
+                }
             }
             $this->assertSame(3, $hop['options']['curl'][CURLOPT_CONNECTTIMEOUT]);
         }
     }
 
-    public static function curlCookieRedirects(): array
+    public static function curlOriginRedirects(): array
     {
         return [
             'same origin' => ['https://example.com/next', true],
             'different host' => ['https://other.example/next', false],
             'different port' => ['https://example.com:8443/next', false],
+            'different scheme' => ['http://example.com:443/next', false],
         ];
     }
 
     /**
      * @dataProvider curlProxyRedirects
      */
-    public function testCurlCredentialsFollowProxyIdentity(string $location, array $proxy, bool $keepCredentials): void
+    public function testCurlCredentialsFollowProxyIdentity(
+        string $location,
+        array $proxy,
+        bool $keepCredentials,
+        bool $keepProxyHeaders = true
+    ): void
     {
         if (!defined('CURLOPT_PROXYUSERPWD')) {
             $this->markTestSkipped('The cURL extension is required for this test.');
@@ -495,6 +514,9 @@ class RedirectHandlerTest extends TestCase
             CURLOPT_PROXYUSERNAME => 'test-user',
             CURLOPT_PROXYPASSWORD => 'test-password',
         ];
+        if (defined('CURLOPT_PROXYHEADER')) {
+            $credentials[CURLOPT_PROXYHEADER] = ['Proxy-Authorization: Basic test-proxy-token'];
+        }
         $curlOptions = $credentials + [CURLOPT_CONNECTTIMEOUT => 3];
 
         $client->get('https://example.com/start', ['curl' => $curlOptions]);
@@ -502,8 +524,10 @@ class RedirectHandlerTest extends TestCase
         $this->assertSame($curlOptions, $history[0]['options']['curl']);
         foreach (array_slice($history, 1) as $hop) {
             foreach ($credentials as $option => $value) {
-                $this->assertSame($keepCredentials, array_key_exists($option, $hop['options']['curl']));
-                if ($keepCredentials) {
+                $keepOption = $keepCredentials
+                    && ($keepProxyHeaders || !defined('CURLOPT_PROXYHEADER') || $option !== CURLOPT_PROXYHEADER);
+                $this->assertSame($keepOption, array_key_exists($option, $hop['options']['curl']));
+                if ($keepOption) {
                     $this->assertSame($value, $hop['options']['curl'][$option]);
                 }
             }
@@ -513,7 +537,7 @@ class RedirectHandlerTest extends TestCase
 
     public static function curlProxyRedirects(): array
     {
-        return [
+        $cases = [
             'same proxy across origins' => [
                 'https://other.example/next',
                 ['https' => 'http://proxy.example:8080'],
@@ -531,6 +555,20 @@ class RedirectHandlerTest extends TestCase
             ],
             'no proxy' => ['https://example.com/next', [], false],
         ];
+        foreach (['socks4', 'socks4a', 'socks5', 'socks5h'] as $scheme) {
+            $cases[$scheme . ' unchanged'] = [
+                'https://other.example/next',
+                ['https' => $scheme . '://proxy.example:1080'],
+                true,
+                false,
+            ];
+            $cases[$scheme . ' changed'] = [
+                'http://other.example/next',
+                ['https' => $scheme . '://proxy.example:1080', 'http' => $scheme . '://second-proxy.example:1080'],
+                false,
+            ];
+        }
+        return $cases;
     }
 
     /**
@@ -577,7 +615,7 @@ class RedirectHandlerTest extends TestCase
         $matchesNoProxy = method_exists(ProxyOptions::class, 'isUriInNoProxy')
             ? [ProxyOptions::class, 'isUriInNoProxy']
             : static fn(UriInterface $uri, array $noProxy): bool => Utils::isHostInNoProxy($uri->getHost(), $noProxy);
-        return [
+        $cases = [
             'same proxy across origins' => [$same, $other, $proxy, true],
             'same proxy same origin' => [$same, 'https://example.com/end', $proxy, true],
             'no proxy same origin' => [$same, 'https://example.com/end', '', false],
@@ -611,6 +649,53 @@ class RedirectHandlerTest extends TestCase
                 !$matchesNoProxy(new Uri('https://[::1]/end'), ['::1']),
             ],
             'same proxy without scheme' => [$same, 'http://other.example/end', ['https' => 'proxy.example:8080', 'http' => $proxy], true],
+        ];
+        foreach (['socks4', 'socks4a', 'socks5', 'socks5h'] as $scheme) {
+            $cases[$scheme . ' omits HTTP proxy header'] = [$same, $other, $scheme . '://proxy.example:1080', false];
+            $cases[$scheme . ' changed'] = [
+                $same,
+                'http://other.example/end',
+                ['https' => $scheme . '://proxy.example:1080', 'http' => $scheme . '://second-proxy.example:1080'],
+                false,
+            ];
+        }
+        $cases['unsupported proxy scheme'] = [$same, $other, 'unsupported://proxy.example:1080', false];
+        return $cases;
+    }
+
+    /**
+     * @dataProvider nonHttpProxyRoutes
+     */
+    public function testNonHttpProxyRoutesRemoveRawProxyAuthorization(string $proxy): void
+    {
+        if (!defined('CURLOPT_HTTPHEADER')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => '/next']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+        $rawHeaders = [
+            'pRoXy-Authorization: Basic test-proxy-token',
+            'Proxy-Authorization;',
+            'X-Custom: example',
+        ];
+
+        $client->get('https://example.com/start', ['curl' => [CURLOPT_HTTPHEADER => $rawHeaders]]);
+
+        $this->assertSame($rawHeaders, $history[0]['options']['curl'][CURLOPT_HTTPHEADER]);
+        $this->assertSame(['X-Custom: example'], $history[1]['options']['curl'][CURLOPT_HTTPHEADER]);
+    }
+
+    public static function nonHttpProxyRoutes(): array
+    {
+        return [
+            'direct' => [''],
+            'SOCKS' => ['socks5://proxy.example:1080'],
         ];
     }
 
