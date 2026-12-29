@@ -11,11 +11,11 @@ namespace Microsoft\Kiota\Http;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\HandlerStack;
-use GuzzleHttp\Middleware as GuzzleMiddleware;
 use GuzzleHttp\Utils;
 use Microsoft\Kiota\Http\Middleware\HeadersInspectionHandler;
 use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
 use Microsoft\Kiota\Http\Middleware\ParametersNameDecodingHandler;
+use Microsoft\Kiota\Http\Middleware\RedirectHandler;
 use Microsoft\Kiota\Http\Middleware\RetryHandler;
 use Microsoft\Kiota\Http\Middleware\UrlReplaceHandler;
 use Microsoft\Kiota\Http\Middleware\UserAgentHandler;
@@ -75,7 +75,7 @@ class KiotaClientFactory
         $handlerStack->push(KiotaMiddleware::urlReplace(), UrlReplaceHandler::HANDLER_NAME);
         $handlerStack->push(KiotaMiddleware::parameterNamesDecoding(), ParametersNameDecodingHandler::HANDLER_NAME);
         $handlerStack->push(KiotaMiddleware::userAgent(), UserAgentHandler::HANDLER_NAME);
-        $handlerStack->push(GuzzleMiddleware::redirect(), 'kiotaRedirectHandler');
+        $handlerStack->push(KiotaMiddleware::redirect(), RedirectHandler::HANDLER_NAME);
         $handlerStack->push(KiotaMiddleware::retry(), RetryHandler::HANDLER_NAME);
         $handlerStack->push(KiotaMiddleware::headersInspection(), HeadersInspectionHandler::HANDLER_NAME);
         return $handlerStack;

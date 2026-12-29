@@ -4,6 +4,7 @@ namespace Microsoft\Kiota\Http\Test;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\BadResponseException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
@@ -16,6 +17,8 @@ use Microsoft\Kiota\Http\Middleware\Options\UserAgentHandlerOption;
 use Microsoft\Kiota\Http\Middleware\UrlReplaceHandler;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\UriInterface;
 
 class KiotaClientFactoryTest extends TestCase
 {
@@ -33,6 +36,200 @@ class KiotaClientFactoryTest extends TestCase
     public function testGetDefaultHandlerStack()
     {
         $this->assertInstanceOf(HandlerStack::class, KiotaClientFactory::getDefaultHandlerStack());
+    }
+
+    /**
+     * @dataProvider insecureRedirects
+     */
+    public function testDefaultStackRejectsHttpsToHttpRedirect(
+        int $statusCode,
+        string $uri,
+        string $redirectUri,
+        $redirectOptions,
+        bool $async
+    ): void {
+        $history = [];
+        $mockHandler = new MockHandler([
+            new Response($statusCode, ['Location' => $redirectUri]),
+            new Response(200),
+        ]);
+        $stack = KiotaClientFactory::getDefaultHandlerStack();
+        $stack->setHandler($mockHandler);
+        $stack->push(Middleware::history($history));
+        $client = KiotaClientFactory::createWithMiddleware($stack);
+        $callbackInvoked = false;
+        if (is_array($redirectOptions)) {
+            $redirectOptions['on_redirect'] = static function () use (&$callbackInvoked): void {
+                $callbackInvoked = true;
+            };
+        }
+        $options = [
+            'allow_redirects' => $redirectOptions,
+            'headers' => [
+                'Authorization' => 'Bearer test-token',
+                'Proxy-Authorization' => 'Basic test-proxy-token',
+                'Cookie' => 'session=test-session',
+                'X-Api-Key' => 'test-api-key',
+            ],
+            'body' => '{"secret":"test-payload"}',
+        ];
+
+        $this->expectException(BadResponseException::class);
+        try {
+            if ($async) {
+                $client->requestAsync('POST', $uri, $options)->wait();
+            } else {
+                $client->post($uri, $options);
+            }
+        } finally {
+            $this->assertCount(1, $history);
+            $this->assertSame($uri, (string) $history[0]['request']->getUri());
+            $this->assertCount(1, $mockHandler);
+            $this->assertFalse($callbackInvoked);
+        }
+    }
+
+    public static function insecureRedirects(): array
+    {
+        return [
+            '301 default options' => [301, 'https://example.com/start', 'http://example.com/end', true, false],
+            '302 same effective port' => [302, 'https://example.com:80/start', 'http://example.com/end', true, false],
+            '303 cross host' => [303, 'https://example.com/start', 'http://other.example/end', true, false],
+            '307 explicit protocols' => [307, 'https://example.com/start', 'http://example.com/end', ['protocols' => ['http', 'https']], false],
+            '308 async' => [308, 'https://example.com/start', 'http://example.com/end', true, true],
+        ];
+    }
+
+    public function testDefaultStackRejectsDowngradeAfterHttpsRedirect(): void
+    {
+        $history = [];
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => 'https://example.com/secure']),
+            new Response(302, ['Location' => 'http://example.com/end']),
+            new Response(200),
+        ]);
+        $stack = KiotaClientFactory::getDefaultHandlerStack();
+        $stack->setHandler($mockHandler);
+        $stack->push(Middleware::history($history));
+        $client = KiotaClientFactory::createWithMiddleware($stack);
+
+        $this->expectException(BadResponseException::class);
+        try {
+            $client->get('https://example.com/start');
+        } finally {
+            $this->assertCount(2, $history);
+            $this->assertSame('https://example.com/secure', (string) $history[1]['request']->getUri());
+            $this->assertCount(1, $mockHandler);
+        }
+    }
+
+    /**
+     * @dataProvider allowedRedirects
+     */
+    public function testDefaultStackPreservesAllowedRedirects(
+        string $uri,
+        string $location,
+        string $redirectUri
+    ): void {
+        $history = [];
+        $callbacks = [];
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => $location]),
+            new Response(200),
+        ]);
+        $stack = KiotaClientFactory::getDefaultHandlerStack();
+        $stack->setHandler($mockHandler);
+        $stack->push(Middleware::history($history));
+        $client = KiotaClientFactory::createWithMiddleware($stack);
+
+        $response = $client->get($uri, [
+            'allow_redirects' => [
+                'track_redirects' => true,
+                'on_redirect' => static function (
+                    RequestInterface $request,
+                    ResponseInterface $response,
+                    UriInterface $uri
+                ) use (&$callbacks): void {
+                    $callbacks[] = [(string) $request->getUri(), $response->getStatusCode(), (string) $uri];
+                },
+            ],
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertCount(2, $history);
+        $this->assertSame($redirectUri, (string) $history[1]['request']->getUri());
+        $this->assertSame([[$uri, 302, $redirectUri]], $callbacks);
+        $this->assertSame($redirectUri, $response->getHeaderLine('X-Guzzle-Redirect-History'));
+    }
+
+    public static function allowedRedirects(): array
+    {
+        return [
+            'https' => ['https://example.com/start', 'https://example.com/end', 'https://example.com/end'],
+            'relative' => ['https://example.com/start', '/end', 'https://example.com/end'],
+            'http' => ['http://example.com/start', 'http://example.com/end', 'http://example.com/end'],
+        ];
+    }
+
+    public function testDefaultStackScrubsSensitiveHeadersOnCrossOriginRedirect(): void
+    {
+        $history = [];
+        $headers = [
+            'Authorization' => 'Bearer test-token',
+            'Cookie' => 'session=test-session',
+            'Proxy-Authorization' => 'Basic test-proxy-token',
+            'X-API-Key' => 'test-api-key',
+            'Ocp-Apim-Subscription-Key' => 'test-subscription-key',
+        ];
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => 'https://untrusted.invalid/resource']),
+            new Response(200),
+        ]);
+        $stack = KiotaClientFactory::getDefaultHandlerStack();
+        $stack->setHandler($mockHandler);
+        $stack->push(Middleware::history($history));
+        $client = KiotaClientFactory::createWithMiddleware($stack);
+
+        $response = $client->get('https://graph.microsoft.com/v1.0/me', [
+            'proxy' => '',
+            'headers' => $headers + ['Accept' => 'application/json'],
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertCount(2, $history);
+        foreach ($headers as $name => $value) {
+            $this->assertSame($value, $history[0]['request']->getHeaderLine($name));
+            $this->assertFalse($history[1]['request']->hasHeader($name));
+        }
+        $this->assertSame('application/json', $history[1]['request']->getHeaderLine('Accept'));
+    }
+
+    /**
+     * @dataProvider disabledRedirects
+     */
+    public function testDefaultStackPreservesDisabledRedirects($redirectOptions): void
+    {
+        $mockHandler = new MockHandler([
+            new Response(302, ['Location' => 'http://example.com/end']),
+            new Response(200),
+        ]);
+        $stack = KiotaClientFactory::getDefaultHandlerStack();
+        $stack->setHandler($mockHandler);
+        $client = KiotaClientFactory::createWithMiddleware($stack);
+
+        $response = $client->get('https://example.com/start', ['allow_redirects' => $redirectOptions]);
+
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertCount(1, $mockHandler);
+    }
+
+    public static function disabledRedirects(): array
+    {
+        return [
+            'disabled' => [false],
+            'empty options' => [[]],
+            'zero max redirects' => [['max' => 0]],
+        ];
     }
 
     public function testDefaultHandlerStackIncludesUrlReplaceHandler(): void
