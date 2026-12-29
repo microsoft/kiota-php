@@ -87,6 +87,7 @@ class RedirectHandler
                 $allowSchemeChange,
                 $sensitiveHeaders
             ): PromiseInterface {
+                $options = self::withoutNativeRedirects($options);
                 $proxy = self::getProxyIdentity($request->getUri(), $options);
                 if (!$initialRequest) {
                     self::validateScheme($previousUri, $request->getUri(), $allowSchemeChange, $request);
@@ -135,7 +136,7 @@ class RedirectHandler
                     );
                     if ($stripSensitiveHeaders) {
                         unset($options['auth'], $options['cert'], $options['ssl_key']);
-                        foreach ([
+                        $options = self::withoutCurlOptions($options, [
                             'CURLOPT_HTTPAUTH',
                             'CURLOPT_USERPWD',
                             'CURLOPT_USERNAME',
@@ -152,11 +153,11 @@ class RedirectHandler
                             'CURLOPT_KEYPASSWD',
                             'CURLOPT_TLSAUTH_USERNAME',
                             'CURLOPT_TLSAUTH_PASSWORD',
-                        ] as $name) {
-                            if (defined($name)) {
-                                unset($options['curl'][constant($name)]);
-                            }
-                        }
+                            'CURLOPT_LOGIN_OPTIONS',
+                            'CURLOPT_SASL_AUTHZID',
+                            'CURLOPT_AWS_SIGV4',
+                            'CURLOPT_GSSAPI_DELEGATION',
+                        ]);
                         $options = self::resetNativeCookieOptions($options, ClientInterface::MAJOR_VERSION);
                         if (($options['cookies'] ?? null) instanceof CookieJarInterface) {
                             $options['cookies'] = self::withoutOutgoingCookies($options['cookies']);
@@ -174,7 +175,7 @@ class RedirectHandler
                         }
                     }
                     if ($stripProxyCredentials) {
-                        foreach ([
+                        $options = self::withoutCurlOptions($options, [
                             'CURLOPT_PROXYUSERPWD',
                             'CURLOPT_PROXYUSERNAME',
                             'CURLOPT_PROXYPASSWORD',
@@ -185,20 +186,18 @@ class RedirectHandler
                             'CURLOPT_PROXY_KEYPASSWD',
                             'CURLOPT_PROXY_TLSAUTH_USERNAME',
                             'CURLOPT_PROXY_TLSAUTH_PASSWORD',
-                        ] as $name) {
-                            if (defined($name)) {
-                                unset($options['curl'][constant($name)]);
-                            }
-                        }
+                        ]);
                     }
                     if ($stripProxyAuthorization) {
-                        if (defined('CURLOPT_PROXYHEADER')) {
-                            unset($options['curl'][\CURLOPT_PROXYHEADER]);
-                        }
-                        if (defined('CURLOPT_HTTPHEADER') && is_array($options['curl'][\CURLOPT_HTTPHEADER] ?? null)) {
-                            $options['curl'][\CURLOPT_HTTPHEADER] = self::withoutProxyAuthorizationLines(
-                                $options['curl'][\CURLOPT_HTTPHEADER]
+                        $options = self::withoutCurlOptions($options, ['CURLOPT_PROXYHEADER']);
+                        $curlOptions = $options['curl'] ?? null;
+                        if (defined('CURLOPT_HTTPHEADER') && is_array($curlOptions)
+                            && is_array($curlOptions[\CURLOPT_HTTPHEADER] ?? null)
+                        ) {
+                            $curlOptions[\CURLOPT_HTTPHEADER] = self::withoutProxyAuthorizationLines(
+                                $curlOptions[\CURLOPT_HTTPHEADER]
                             );
+                            $options['curl'] = $curlOptions;
                         }
                         $streamContext = $options['stream_context'] ?? null;
                         if (is_array($streamContext) && is_array($streamContext['http'] ?? null)) {
@@ -245,6 +244,43 @@ class RedirectHandler
             }
         );
         return $redirectHandler($request, $options);
+    }
+
+    /**
+     * Native transport redirects would bypass this middleware's validation and scrubbing.
+     *
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>
+     */
+    private static function withoutNativeRedirects(array $options): array
+    {
+        $options = self::withoutCurlOptions($options, ['CURLOPT_FOLLOWLOCATION', 'CURLOPT_UNRESTRICTED_AUTH']);
+        $streamContext = $options['stream_context'] ?? null;
+        if (is_array($streamContext) && is_array($streamContext['http'] ?? null)) {
+            unset($streamContext['http']['follow_location'], $streamContext['http']['max_redirects']);
+            $options['stream_context'] = $streamContext;
+        }
+        return $options;
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     * @param array<string> $names
+     * @return array<string, mixed>
+     */
+    private static function withoutCurlOptions(array $options, array $names): array
+    {
+        $curlOptions = $options['curl'] ?? null;
+        if (!is_array($curlOptions)) {
+            return $options;
+        }
+        foreach ($names as $name) {
+            if (defined($name)) {
+                unset($curlOptions[constant($name)]);
+            }
+        }
+        $options['curl'] = $curlOptions;
+        return $options;
     }
 
     /**
@@ -448,6 +484,10 @@ class RedirectHandler
             if (defined($name) && isset($curlOptions[constant($name)])) {
                 return null;
             }
+        }
+        $streamContext = $options['stream_context'] ?? null;
+        if (is_array($streamContext) && is_array($streamContext['http'] ?? null) && isset($streamContext['http']['proxy'])) {
+            return null;
         }
         $proxy = $options['proxy'] ?? null;
         if (is_array($proxy)) {

@@ -512,6 +512,16 @@ class RedirectHandlerTest extends TestCase
         if (defined('CURLOPT_XOAUTH2_BEARER')) {
             $credentials[CURLOPT_XOAUTH2_BEARER] = 'test-token';
         }
+        foreach ([
+            'CURLOPT_LOGIN_OPTIONS' => 'AUTH=*',
+            'CURLOPT_SASL_AUTHZID' => 'test-identity',
+            'CURLOPT_AWS_SIGV4' => 'aws:amz:us-east-1:execute-api',
+            'CURLOPT_GSSAPI_DELEGATION' => defined('CURLGSSAPI_DELEGATION_FLAG') ? CURLGSSAPI_DELEGATION_FLAG : 2,
+        ] as $name => $value) {
+            if (defined($name)) {
+                $credentials[constant($name)] = $value;
+            }
+        }
         $curlOptions = $credentials + [CURLOPT_CONNECTTIMEOUT => 3];
 
         $client->get('https://example.com/start', ['curl' => $curlOptions]);
@@ -942,6 +952,9 @@ class RedirectHandlerTest extends TestCase
      */
     public function testClientCertificatesFollowOrigin(array $locations, array $expectedKept): void
     {
+        if (!defined('CURLOPT_CONNECTTIMEOUT')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
         $history = [];
         $responses = array_map(static fn(string $location): Response => new Response(307, ['Location' => $location]), $locations);
         $responses[] = new Response(200);
@@ -1000,6 +1013,54 @@ class RedirectHandlerTest extends TestCase
                 [false, false],
             ],
         ];
+    }
+
+    public function testNativeTransportRedirectsAreDisabled(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => 'https://other.example/next']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+        $options = ['stream_context' => ['http' => ['follow_location' => 1, 'max_redirects' => 5, 'timeout' => 3]]];
+        if (defined('CURLOPT_FOLLOWLOCATION')) {
+            $options['curl'] = [CURLOPT_FOLLOWLOCATION => true, CURLOPT_UNRESTRICTED_AUTH => true, CURLOPT_CONNECTTIMEOUT => 3];
+        }
+
+        $client->get('https://example.com/start', $options);
+
+        foreach ($history as $hop) {
+            $this->assertSame(['timeout' => 3], $hop['options']['stream_context']['http']);
+            if (defined('CURLOPT_FOLLOWLOCATION')) {
+                $this->assertSame([CURLOPT_CONNECTTIMEOUT => 3], array_intersect_key(
+                    $hop['options']['curl'],
+                    [CURLOPT_FOLLOWLOCATION => true, CURLOPT_UNRESTRICTED_AUTH => true, CURLOPT_CONNECTTIMEOUT => true]
+                ));
+            }
+        }
+    }
+
+    public function testStreamContextProxyOverrideDoesNotKeepProxyAuthorization(): void
+    {
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => 'https://other.example/next']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => 'http://proxy.example:8080']);
+
+        $client->get('https://example.com/start', [
+            'headers' => ['Proxy-Authorization' => 'Basic test-proxy-token'],
+            'stream_context' => ['http' => ['proxy' => 'tcp://other-proxy.example:8080']],
+        ]);
+
+        $this->assertSame('Basic test-proxy-token', $history[0]['request']->getHeaderLine('Proxy-Authorization'));
+        $this->assertFalse($history[1]['request']->hasHeader('Proxy-Authorization'));
     }
 
     /**
