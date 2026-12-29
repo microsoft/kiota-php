@@ -434,6 +434,106 @@ class RedirectHandlerTest extends TestCase
     }
 
     /**
+     * @dataProvider curlCookieRedirects
+     */
+    public function testCurlCookieFollowsOrigin(string $location, bool $keepCookie): void
+    {
+        if (!defined('CURLOPT_COOKIE')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(307, ['Location' => '/final']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+        $curlOptions = [CURLOPT_COOKIE => 'session=test-session', CURLOPT_CONNECTTIMEOUT => 3];
+
+        $client->get('https://example.com/start', ['curl' => $curlOptions]);
+
+        $this->assertSame($curlOptions, $history[0]['options']['curl']);
+        foreach (array_slice($history, 1) as $hop) {
+            $this->assertSame($keepCookie, array_key_exists(CURLOPT_COOKIE, $hop['options']['curl']));
+            if ($keepCookie) {
+                $this->assertSame('session=test-session', $hop['options']['curl'][CURLOPT_COOKIE]);
+            }
+            $this->assertSame(3, $hop['options']['curl'][CURLOPT_CONNECTTIMEOUT]);
+        }
+    }
+
+    public static function curlCookieRedirects(): array
+    {
+        return [
+            'same origin' => ['https://example.com/next', true],
+            'different host' => ['https://other.example/next', false],
+            'different port' => ['https://example.com:8443/next', false],
+        ];
+    }
+
+    /**
+     * @dataProvider curlProxyRedirects
+     */
+    public function testCurlCredentialsFollowProxyIdentity(string $location, array $proxy, bool $keepCredentials): void
+    {
+        if (!defined('CURLOPT_PROXYUSERPWD')) {
+            $this->markTestSkipped('The cURL extension is required for this test.');
+        }
+        $history = [];
+        $stack = new HandlerStack(new MockHandler([
+            new Response(307, ['Location' => $location]),
+            new Response(307, ['Location' => '/final']),
+            new Response(200),
+        ]));
+        $stack->push(KiotaMiddleware::redirect(new RedirectOption(true)));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => $proxy]);
+        $credentials = [
+            CURLOPT_PROXYUSERPWD => 'test-user:test-password',
+            CURLOPT_PROXYUSERNAME => 'test-user',
+            CURLOPT_PROXYPASSWORD => 'test-password',
+        ];
+        $curlOptions = $credentials + [CURLOPT_CONNECTTIMEOUT => 3];
+
+        $client->get('https://example.com/start', ['curl' => $curlOptions]);
+
+        $this->assertSame($curlOptions, $history[0]['options']['curl']);
+        foreach (array_slice($history, 1) as $hop) {
+            foreach ($credentials as $option => $value) {
+                $this->assertSame($keepCredentials, array_key_exists($option, $hop['options']['curl']));
+                if ($keepCredentials) {
+                    $this->assertSame($value, $hop['options']['curl'][$option]);
+                }
+            }
+            $this->assertSame(3, $hop['options']['curl'][CURLOPT_CONNECTTIMEOUT]);
+        }
+    }
+
+    public static function curlProxyRedirects(): array
+    {
+        return [
+            'same proxy across origins' => [
+                'https://other.example/next',
+                ['https' => 'http://proxy.example:8080'],
+                true,
+            ],
+            'different proxy' => [
+                'http://other.example/next',
+                ['https' => 'http://proxy.example:8080', 'http' => 'http://second-proxy.example:8080'],
+                false,
+            ],
+            'bypassed proxy' => [
+                'https://other.example/next',
+                ['https' => 'http://proxy.example:8080', 'no' => ['other.example']],
+                false,
+            ],
+            'no proxy' => ['https://example.com/next', [], false],
+        ];
+    }
+
+    /**
      * @dataProvider proxyRedirects
      */
     public function testProxyCredentialsFollowProxyIdentity(

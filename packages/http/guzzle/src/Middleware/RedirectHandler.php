@@ -124,10 +124,18 @@ class RedirectHandler
                         if (defined('CURLOPT_HTTPAUTH') && defined('CURLOPT_USERPWD')) {
                             unset($options['curl'][\CURLOPT_HTTPAUTH], $options['curl'][\CURLOPT_USERPWD]);
                         }
+                        if (defined('CURLOPT_COOKIE')) {
+                            unset($options['curl'][\CURLOPT_COOKIE]);
+                        }
                     }
                     $stripProxyCredentials = $stripProxyCredentials || $proxy === null || $proxy !== $previousProxy;
                     if ($stripProxyCredentials) {
                         $request = $request->withoutHeader('Proxy-Authorization');
+                        foreach (['CURLOPT_PROXYUSERPWD', 'CURLOPT_PROXYUSERNAME', 'CURLOPT_PROXYPASSWORD'] as $name) {
+                            if (defined($name)) {
+                                unset($options['curl'][constant($name)]);
+                            }
+                        }
                     }
                 }
                 $initialRequest = false;
