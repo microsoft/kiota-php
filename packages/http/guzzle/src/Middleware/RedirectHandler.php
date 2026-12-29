@@ -134,7 +134,7 @@ class RedirectHandler
                         $stripProxyAuthorization
                     );
                     if ($stripSensitiveHeaders) {
-                        unset($options['auth']);
+                        unset($options['auth'], $options['cert'], $options['ssl_key']);
                         foreach ([
                             'CURLOPT_HTTPAUTH',
                             'CURLOPT_USERPWD',
@@ -143,6 +143,15 @@ class RedirectHandler
                             'CURLOPT_XOAUTH2_BEARER',
                             'CURLOPT_COOKIE',
                             'CURLOPT_HTTPHEADER',
+                            'CURLOPT_SSLCERT',
+                            'CURLOPT_SSLCERT_BLOB',
+                            'CURLOPT_SSLCERTPASSWD',
+                            'CURLOPT_SSLKEY',
+                            'CURLOPT_SSLKEY_BLOB',
+                            'CURLOPT_SSLKEYPASSWD',
+                            'CURLOPT_KEYPASSWD',
+                            'CURLOPT_TLSAUTH_USERNAME',
+                            'CURLOPT_TLSAUTH_PASSWORD',
                         ] as $name) {
                             if (defined($name)) {
                                 unset($options['curl'][constant($name)]);
@@ -154,8 +163,13 @@ class RedirectHandler
                         }
                         // Guzzle 7 stream handlers send raw stream-context headers instead of request headers.
                         $streamContext = $options['stream_context'] ?? null;
-                        if (is_array($streamContext) && is_array($streamContext['http'] ?? null)) {
-                            unset($streamContext['http']['header']);
+                        if (is_array($streamContext)) {
+                            if (is_array($streamContext['http'] ?? null)) {
+                                unset($streamContext['http']['header']);
+                            }
+                            if (is_array($streamContext['ssl'] ?? null)) {
+                                unset($streamContext['ssl']['local_cert'], $streamContext['ssl']['local_pk'], $streamContext['ssl']['passphrase']);
+                            }
                             $options['stream_context'] = $streamContext;
                         }
                     }

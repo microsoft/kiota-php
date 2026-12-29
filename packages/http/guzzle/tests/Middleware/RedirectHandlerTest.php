@@ -936,6 +936,73 @@ class RedirectHandlerTest extends TestCase
     }
 
     /**
+     * @dataProvider clientCertificateRedirects
+     * @param array<string> $locations
+     * @param array<bool> $expectedKept
+     */
+    public function testClientCertificatesFollowOrigin(array $locations, array $expectedKept): void
+    {
+        $history = [];
+        $responses = array_map(static fn(string $location): Response => new Response(307, ['Location' => $location]), $locations);
+        $responses[] = new Response(200);
+        $stack = new HandlerStack(new MockHandler($responses));
+        $stack->push(KiotaMiddleware::redirect());
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'proxy' => '']);
+        $curl = [CURLOPT_CONNECTTIMEOUT => 3];
+        foreach ([
+            'CURLOPT_SSLCERT' => 'client.pem',
+            'CURLOPT_SSLCERT_BLOB' => 'client-cert',
+            'CURLOPT_SSLKEY' => 'client.key',
+            'CURLOPT_SSLKEY_BLOB' => 'client-key',
+            'CURLOPT_KEYPASSWD' => 'test-key-password',
+            'CURLOPT_TLSAUTH_USERNAME' => 'test-tls-user',
+            'CURLOPT_TLSAUTH_PASSWORD' => 'test-tls-password',
+        ] as $name => $value) {
+            if (defined($name)) {
+                $curl[constant($name)] = $value;
+            }
+        }
+        $ssl = ['local_cert' => 'client.pem', 'local_pk' => 'client.key', 'passphrase' => 'test-key-password', 'verify_peer' => true];
+        $options = [
+            'cert' => ['client.pem', 'test-cert-password'],
+            'ssl_key' => ['client.key', 'test-key-password'],
+            'curl' => $curl,
+            'stream_context' => ['ssl' => $ssl],
+        ];
+
+        $client->get('https://example.com/start', $options);
+
+        foreach ($expectedKept as $index => $kept) {
+            $hop = $history[$index + 1]['options'];
+            foreach (['cert', 'ssl_key'] as $option) {
+                $this->assertSame($kept, array_key_exists($option, $hop), $option);
+            }
+            foreach ($curl as $option => $value) {
+                $keepOption = $kept || $option === CURLOPT_CONNECTTIMEOUT;
+                $this->assertSame($keepOption, array_key_exists($option, $hop['curl']));
+                if ($keepOption) {
+                    $this->assertSame($value, $hop['curl'][$option]);
+                }
+            }
+            $this->assertSame($kept ? $ssl : ['verify_peer' => true], $hop['stream_context']['ssl']);
+        }
+    }
+
+    public static function clientCertificateRedirects(): array
+    {
+        return [
+            'same origin' => [['/next'], [true]],
+            'different host' => [['https://other.example/next'], [false]],
+            'different port' => [['https://example.com:8443/next'], [false]],
+            'later hop back to origin' => [
+                ['https://other.example/next', 'https://example.com/end'],
+                [false, false],
+            ],
+        ];
+    }
+
+    /**
      * @dataProvider nativeProxyTypes
      */
     public function testNativeProxyTypeControlsHttpProxyHeaders(

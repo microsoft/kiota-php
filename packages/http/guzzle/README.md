@@ -51,7 +51,8 @@ throughout the redirect chain. Credentials that will be removed are stripped bef
 
 Raw cURL header lists and Guzzle 7 stream-context headers are not carried across origin changes,
 and their `Proxy-Authorization` lines are removed when proxy credentials are not retained. Proxy
-client certificates and TLS-auth credentials are cleared with other proxy credentials.
+client certificates and TLS-auth credentials are cleared with other proxy credentials. Origin
+TLS client certificates, keys, and TLS-auth credentials are not carried across origin changes.
 Use request headers for headers managed by the redirect callback.
 On Guzzle 7, origin changes use an isolated, empty native cURL cookie store.
 After an origin change, cookies from a Guzzle cookie jar are not sent; response cookies are still stored.
