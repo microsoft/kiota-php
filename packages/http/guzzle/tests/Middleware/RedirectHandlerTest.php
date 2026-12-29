@@ -517,6 +517,8 @@ class RedirectHandlerTest extends TestCase
             'CURLOPT_SASL_AUTHZID' => 'test-identity',
             'CURLOPT_AWS_SIGV4' => 'aws:amz:us-east-1:execute-api',
             'CURLOPT_GSSAPI_DELEGATION' => defined('CURLGSSAPI_DELEGATION_FLAG') ? CURLGSSAPI_DELEGATION_FLAG : 2,
+            'CURLOPT_NETRC' => defined('CURL_NETRC_REQUIRED') ? CURL_NETRC_REQUIRED : 2,
+            'CURLOPT_NETRC_FILE' => 'test-netrc',
         ] as $name => $value) {
             if (defined($name)) {
                 $credentials[constant($name)] = $value;
@@ -1039,6 +1041,39 @@ class RedirectHandlerTest extends TestCase
                     $hop['options']['curl'],
                     [CURLOPT_FOLLOWLOCATION => true, CURLOPT_UNRESTRICTED_AUTH => true, CURLOPT_CONNECTTIMEOUT => true]
                 ));
+            }
+        }
+    }
+
+    public function testEnvironmentNoProxyBypassDoesNotKeepProxyAuthorization(): void
+    {
+        $previous = ['no_proxy' => getenv('no_proxy'), 'NO_PROXY' => getenv('NO_PROXY')];
+        putenv('no_proxy');
+        putenv('NO_PROXY=.internal.example');
+        try {
+            foreach ([
+                'https://other.example/next' => true,
+                'https://api.internal.example/next' => ClientInterface::MAJOR_VERSION >= 8,
+            ] as $location => $keepProxyAuthorization) {
+                $history = [];
+                $stack = new HandlerStack(new MockHandler([
+                    new Response(307, ['Location' => $location]),
+                    new Response(200),
+                ]));
+                $stack->push(KiotaMiddleware::redirect());
+                $stack->push(Middleware::history($history));
+                $client = new Client(['handler' => $stack, 'proxy' => 'http://proxy.example:8080']);
+
+                $client->get('https://example.com/start', [
+                    'headers' => ['Proxy-Authorization' => 'Basic test-proxy-token'],
+                ]);
+
+                $this->assertSame('Basic test-proxy-token', $history[0]['request']->getHeaderLine('Proxy-Authorization'));
+                $this->assertSame($keepProxyAuthorization, $history[1]['request']->hasHeader('Proxy-Authorization'), $location);
+            }
+        } finally {
+            foreach ($previous as $name => $value) {
+                putenv($value === false ? $name : "$name=$value");
             }
         }
     }

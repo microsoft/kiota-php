@@ -53,6 +53,9 @@ Raw cURL header lists and Guzzle 7 stream-context headers are not carried across
 and their `Proxy-Authorization` lines are removed when proxy credentials are not retained. Proxy
 client certificates and TLS-auth credentials are cleared with other proxy credentials. Origin
 TLS client certificates, keys, and TLS-auth credentials are not carried across origin changes.
+cURL `.netrc` settings are also cleared on origin changes, because a `default` entry matches any host.
+On Guzzle 7, a redirect to a host listed in the `no_proxy`/`NO_PROXY` environment variable does
+not keep proxy credentials, because libcurl may connect to it directly.
 Native cURL and stream redirect following is disabled so every redirect goes through this policy.
 Use request headers for headers managed by the redirect callback.
 On Guzzle 7, origin changes use an isolated, empty native cURL cookie store.

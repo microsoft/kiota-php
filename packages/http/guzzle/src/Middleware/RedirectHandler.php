@@ -157,6 +157,9 @@ class RedirectHandler
                             'CURLOPT_SASL_AUTHZID',
                             'CURLOPT_AWS_SIGV4',
                             'CURLOPT_GSSAPI_DELEGATION',
+                            // A .netrc "default" entry matches every host.
+                            'CURLOPT_NETRC',
+                            'CURLOPT_NETRC_FILE',
                         ]);
                         $options = self::resetNativeCookieOptions($options, ClientInterface::MAJOR_VERSION);
                         if (($options['cookies'] ?? null) instanceof CookieJarInterface) {
@@ -471,6 +474,46 @@ class RedirectHandler
     }
 
     /**
+     * Conservatively mirrors libcurl's environment no_proxy matching.
+     */
+    private static function isHostInEnvironmentNoProxy(string $host, int $guzzleMajorVersion): bool
+    {
+        // Guzzle 8 always pins CURLOPT_NOPROXY.
+        if ($guzzleMajorVersion >= 8) {
+            return false;
+        }
+        $noProxy = getenv('no_proxy');
+        if (!is_string($noProxy) || $noProxy === '') {
+            $noProxy = getenv('NO_PROXY');
+        }
+        if (!is_string($noProxy) || trim($noProxy) === '') {
+            return false;
+        }
+        $host = rtrim(strtolower(trim($host, '[]')), '.');
+        $hostIsIp = filter_var($host, FILTER_VALIDATE_IP) !== false;
+        foreach (preg_split('/[\s,]+/', $noProxy) ?: [] as $entry) {
+            $entry = rtrim(strtolower(trim($entry, '[]')), '.');
+            if ($entry === '') {
+                continue;
+            }
+            if ($entry === '*') {
+                return true;
+            }
+            if (str_contains($entry, '/')) {
+                if ($hostIsIp) {
+                    return true;
+                }
+                continue;
+            }
+            $entry = ltrim($entry, '.');
+            if ($host === $entry || str_ends_with($host, '.' . $entry)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * @param array<string, mixed> $options
      */
     private static function getProxyIdentity(UriInterface $uri, array $options): ?string
@@ -521,6 +564,10 @@ class RedirectHandler
             $proxy = $proxy[strtolower($uri->getScheme())] ?? null;
         }
         if (!is_string($proxy) || $proxy === '') {
+            return null;
+        }
+        // Guzzle 7 can leave CURLOPT_NOPROXY unset, letting libcurl bypass the proxy via the environment.
+        if (self::isHostInEnvironmentNoProxy($uri->getHost(), ClientInterface::MAJOR_VERSION)) {
             return null;
         }
         try {
